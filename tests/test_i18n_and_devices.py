@@ -1,0 +1,37 @@
+"""i18n 与设备导入注册表测试。"""
+from sleepscope.i18n import get_language, set_language, tr
+from sleepscope.io.devices import DEVICE_IMPORTERS, implemented_devices, is_implemented
+
+
+def test_default_language_is_english():
+    assert get_language() == "en"
+    assert tr("Open") == "Open"
+
+
+def test_set_language_switches_translation():
+    set_language("zh")
+    try:
+        assert tr("Open") == "打开"
+    finally:
+        set_language("en")  # 不影响其他测试
+
+
+def test_missing_key_falls_back_to_key_text_not_blank():
+    assert tr("Some key nobody translated") == "Some key nobody translated"
+
+
+def test_tr_formats_placeholders():
+    set_language("en")
+    assert tr("Opened Nox recording: {n} channels, {m} Nox-scored events (set as reference scoring)",
+              n=3, m=7) == "Opened Nox recording: 3 channels, 7 Nox-scored events (set as reference scoring)"
+
+
+def test_device_registry_has_all_five_vendors():
+    assert set(DEVICE_IMPORTERS) == {"nox", "compumedics", "philips", "somnomedics", "embla"}
+
+
+def test_only_nox_is_implemented():
+    assert is_implemented("nox") is True
+    for vendor in ("compumedics", "philips", "somnomedics", "embla"):
+        assert is_implemented(vendor) is False
+    assert list(implemented_devices()) == ["nox"]

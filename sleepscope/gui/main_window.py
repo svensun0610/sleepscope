@@ -1,0 +1,932 @@
+"""主窗口。"""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from .. import __version__
+from ..analysis import analyze, recompute_metrics
+from ..channels import auto_map
+from ..io.edf import read_edf, write_edf
+from ..i18n import tr
+from ..io.project import export_events_csv, load_scoring, save_scoring
+from ..model import EPOCH, EVENT_CN, AnalysisResult, event_abbr, event_color, event_name, stage_name
+from ..utils import fmt_hms
+from .dialogs import AnalysisDialog, ChannelMapDialog, ReportDialog, Worker
+from .overview import OverviewView
+from .tools_windows import (CustomEventDialog, DatabaseDialog, InterScorerDialog, PatientDialog,
+                            SpectrumWindow, StudyDialog, TableDialog, TrendWindow, db_add,
+                            load_custom_events)
+from .waveform import WaveformView
+
+WINDOWS = [5, 10, 15, 30, 60, 120, 300, 600, 0]          # 0 = 整夜 all
+WIN_LABEL = {5: "5 秒", 10: "10 秒", 15: "15 秒", 30: "30 秒", 60: "1 分", 120: "2 分",
+             300: "5 分", 600: "10 分", 0: "全部"}
+ROLE_ORDER = ["eeg", "eog", "emg_chin", "ecg", "flow", "thorax", "abdomen", "spo2", "pulse",
+              "snore", "leg", "position", "pleth", "etco2", "cpap", "thermistor", "temp"]
+METRIC_ROWS = [
+    ("tst_min", "总睡眠时间 (min)"), ("sleep_efficiency", "睡眠效率 (%)"),
+    ("sleep_latency_min", "入睡潜伏期 (min)"), ("rem_latency_min", "REM 潜伏期 (min)"),
+    ("waso_min", "WASO (min)"), ("n1_pct", "N1 (%)"), ("n2_pct", "N2 (%)"), ("n3_pct", "N3 (%)"),
+    ("rem_pct", "REM (%)"), ("ahi", "AHI (次/h)"), ("severity", "严重程度"), ("oai", "阻塞性暂停指数"),
+    ("cai", "中枢性暂停指数"), ("mai", "混合性暂停指数"), ("hi", "低通气指数"), ("rdi", "RDI"),
+    ("ahi_rem", "REM AHI"), ("ahi_nrem", "NREM AHI"), ("odi", "ODI (次/h)"),
+    ("spo2_mean", "平均 SpO2 (%)"), ("spo2_min", "最低 SpO2 (%)"), ("t90_min", "T90 (min)"),
+    ("hypoxic_burden", "缺氧负荷 (%·min/h)"), ("arousal_index", "觉醒指数"), ("plmi", "PLM 指数"),
+    ("snore_index", "鼾声指数"), ("hr_mean", "平均心率"), ("sdnn_ms", "SDNN (ms)"), ("rmssd_ms", "RMSSD (ms)"),
+    ("oahi", "阻塞性 AHI (OA+MA+OH)"), ("cahi", "中枢性 AHI (CA+CH)"), ("ahi_desat_only", "AHI(仅≥3%氧减)"),
+    ("ventilatory_burden", "通气负荷 (%eupnea·min/h)"), ("csr_min", "潮式呼吸 (min)"),
+    ("phase_angle_mean", "胸腹相位角均值 (°)"), ("co2_max", "最高 CO2 (mmHg)"), ("co2_gt50_min", "CO2>50 时间 (min)"),
+    ("autonomic_arousal_index", "自主神经觉醒指数"), ("ptt_mean_ms", "PTT 均值 (ms)"),
+    ("lf_hf", "HRV LF/HF"), ("af_suspect_min", "疑似房颤 (min)"), ("asystole_n", "停搏次数"),
+    ("bruxism_index", "磨牙指数"), ("rswa_phasic_pct", "RSWA 时相性 (%)"), ("rswa_tonic_pct", "RSWA 紧张性 (%)"),
+    ("cap_rate_pct", "CAP 率 (%)"), ("snore_time_min", "打鼾时间 (min)"), ("pap_optimal", "建议 PAP 压力"),
+]
+
+
+# 事件分类（右侧事件列表）
+EVENT_CATS = [
+    ("All", None),
+    ("System Events (lights/artifact)", ("Lights Off", "Lights On", "Artifact", "Manual", "Custom")),
+    ("Respiratory", ("Obstructive Apnea", "Central Apnea", "Mixed Apnea", "Apnea", "Hypopnea", "RERA",
+              "Cheyne-Stokes", "Periodic Breathing", "Hypoventilation")),
+    ("SpO2", ("Desaturation",)),
+    ("Arousal", ("Arousal", "Autonomic Arousal")),
+    ("Limb Movement / EMG", ("Limb Movement", "PLM", "Bruxism", "RSWA")),
+    ("Cardiac", ("Bradycardia", "Tachycardia", "Atrial Fibrillation", "Asystole")),
+    ("Snore / Position", ("Snore", "Body Position Change")),
+]
+
+# 右侧面板：短名称 + 悬停显示全称
+METRIC_ABBR = {lab: (ab, lab) for lab, ab in [
+    ("总睡眠时间 (min)", "TST"), ("睡眠效率 (%)", "SE %"), ("入睡潜伏期 (min)", "SL"), ("REM 潜伏期 (min)", "REM-L"),
+    ("WASO (min)", "WASO"), ("N1 (%)", "N1 %"), ("N2 (%)", "N2 %"), ("N3 (%)", "N3 %"), ("REM (%)", "REM %"),
+    ("AHI (次/h)", "AHI"), ("严重程度", "Sev."), ("阻塞性暂停指数", "OAI"), ("中枢性暂停指数", "CAI"),
+    ("混合性暂停指数", "MAI"), ("低通气指数", "HI"), ("RDI", "RDI"), ("REM AHI", "AHI-R"), ("NREM AHI", "AHI-NR"),
+    ("ODI (次/h)", "ODI"), ("平均 SpO2 (%)", "SpO2 avg"), ("最低 SpO2 (%)", "SpO2 min"), ("T90 (min)", "T90"),
+    ("缺氧负荷 (%·min/h)", "HB"), ("觉醒指数", "ArI"), ("PLM 指数", "PLMI"), ("鼾声指数", "SnI"),
+    ("平均心率", "HR avg"), ("SDNN (ms)", "SDNN"), ("RMSSD (ms)", "RMSSD"),
+    ("阻塞性 AHI (OA+MA+OH)", "oAHI"), ("中枢性 AHI (CA+CH)", "cAHI"), ("AHI(仅≥3%氧减)", "AHI3%"),
+    ("通气负荷 (%eupnea·min/h)", "VB"), ("潮式呼吸 (min)", "CSR"), ("胸腹相位角均值 (°)", "Phase"),
+    ("最高 CO2 (mmHg)", "CO2 max"), ("CO2>50 时间 (min)", "CO2>50"), ("自主神经觉醒指数", "AArI"),
+    ("PTT 均值 (ms)", "PTT"), ("HRV LF/HF", "LF/HF"), ("疑似房颤 (min)", "AF min"), ("停搏次数", "Asys"),
+    ("磨牙指数", "BrxI"), ("RSWA 时相性 (%)", "RSWA-p"), ("RSWA 紧张性 (%)", "RSWA-t"), ("CAP 率 (%)", "CAP %"),
+    ("打鼾时间 (min)", "Snore min"), ("建议 PAP 压力", "PAP opt")]}
+for _p, _a in (("仰卧", "Sup"), ("左侧", "Left"), ("右侧", "Right"), ("俯卧", "Prone"), ("直立", "Up")):
+    METRIC_ABBR[f"{_p} AHI"] = (f"AHI-{_a}", f"{_p} AHI")
+
+
+def _compact_table(t):
+    """紧凑表格：小字号、窄行高、列宽随内容自适应、无行号。"""
+    from ._font import cjk_font
+    f = QtGui.QFont(cjk_font(), 8)
+    t.setFont(f)
+    t.horizontalHeader().setFont(f)
+    t.verticalHeader().hide()
+    t.verticalHeader().setDefaultSectionSize(18)
+    t.horizontalHeader().setMinimumSectionSize(30)
+    t.horizontalHeader().setStretchLastSection(True)
+    t.setWordWrap(False)
+    t.setShowGrid(False)
+    t.setAlternatingRowColors(True)
+    t.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"SleepScope {__version__}")
+        self.resize(1500, 950)
+        self.rec = None
+        self.result = None
+        self.mapping = {}
+        self.rule = "3A"
+        self.dirty = False
+        self.study = {}
+        self.patient = {}
+        self.reference = None   # 用于一致性比较的另一份判读
+        load_custom_events()
+
+        self.wave = WaveformView()
+        self.overview = OverviewView()
+        self.overview.setMinimumHeight(120)
+        self.overview.setMaximumHeight(260)
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        split.addWidget(self.overview)
+        split.addWidget(self.wave)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setCollapsible(0, True)
+        split.setCollapsible(1, False)
+        split.setHandleWidth(4)
+        self.split = split
+        self.overview.hide()              # 没有数据时不显示总览，避免中间出现空白条
+        self.setCentralWidget(split)
+
+        # 右侧：事件列表 + 指标
+        self.ev_table = QtWidgets.QTableWidget(0, 3)
+        self.ev_table.setHorizontalHeaderLabels(["Time", "Type", "Dur"])
+        _compact_table(self.ev_table)
+        self.ev_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.ev_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.ev_table.cellDoubleClicked.connect(self._jump_event_row)
+        self.ev_filter = QtWidgets.QComboBox()
+        self.ev_cat = QtWidgets.QComboBox()
+        for name, _ in EVENT_CATS:
+            self.ev_cat.addItem(tr(name))
+        self.ev_cat.currentIndexChanged.connect(self._on_ev_cat)
+        self.ev_filter.currentIndexChanged.connect(self._fill_events)
+        self._on_ev_cat(0)
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(2, 2, 2, 2)
+        v.addWidget(self.ev_cat)
+        v.addWidget(self.ev_filter)
+        self.ev_count = QtWidgets.QLabel()
+        self.ev_count.setStyleSheet("color:#666;font-size:8pt;")
+        v.addWidget(self.ev_count)
+        v.addWidget(self.ev_table)
+        d1 = QtWidgets.QDockWidget("Events", self)
+        d1.setWidget(w)
+        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, d1)
+
+        self.metric_table = QtWidgets.QTableWidget(0, 2)
+        self.metric_table.setHorizontalHeaderLabels(["Index", "Value"])
+        _compact_table(self.metric_table)
+        d2 = QtWidgets.QDockWidget("Results", self)
+        d2.setWidget(self.metric_table)
+        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, d2)
+        self.tabifyDockWidget(d1, d2)
+        d1.raise_()
+        for d in (d1, d2):
+            d.setMinimumWidth(150)
+        self.resizeDocks([d1], [210], QtCore.Qt.Horizontal)
+
+        self._build_toolbar()
+        self._build_menu()
+        self.status = self.statusBar()
+        self.pos_label = QtWidgets.QLabel()
+        self.status.addPermanentWidget(self.pos_label)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setMaximumWidth(200)
+        self.progress.hide()
+        self.status.addPermanentWidget(self.progress)
+
+        self.wave.windowChanged.connect(self._on_window)
+        self.wave.eventsEdited.connect(self._on_edited)
+        self.wave.eventSelected.connect(lambda e: self.status.showMessage(
+            f"{event_name(e.type)}  {fmt_hms(e.start)}  {e.duration:.1f}s  {e.info}", 8000))
+        self.wave.scaleChanged.connect(self._sync_scale)
+        self.wave.cursorMoved.connect(lambda s: self.cursor_label.setText("  " + s + "  "))
+        self.wave.showAllChannels.connect(lambda: self._setup_channels(list(self.rec.signals)[:24]) if self.rec else None)
+        self.overview.jumpTo.connect(lambda t: self.wave.set_window(t - self.wave.win / 2))
+        self.ev_table.installEventFilter(self)
+        self.ev_table.itemSelectionChanged.connect(self._ev_row_selected)
+        self.cursor_label = QtWidgets.QLabel()
+        self.status.insertPermanentWidget(0, self.cursor_label)
+
+    # ------------------------------------------------------------ UI
+    def _build_toolbar(self):
+        tb = self.addToolBar(tr("Main Toolbar"))
+        tb.addAction(tr("Open"), self.open_file)
+        tb.addAction(tr("Open External Device Data…"), self.open_external_device)
+        tb.addAction(tr("Demo Data"), self.open_demo)
+        tb.addSeparator()
+        tb.addAction(tr("Auto Analyze"), self.run_analysis)
+        tb.addAction(tr("Generate Report"), self.make_report)
+        # 第二行：浏览导航（单独一行，保证页码始终可见）
+        self.addToolBarBreak()
+        tb = self.addToolBar(tr("Navigation"))
+        tb.addAction(tr("◀ Prev Page"), lambda: self.wave.page(-1))
+        tb.addAction(tr("Next Page ▶"), lambda: self.wave.page(1))
+        tb.addWidget(QtWidgets.QLabel(tr(" Window: ")))
+        self.win_box = QtWidgets.QComboBox()
+        for s in WINDOWS:
+            self.win_box.addItem(WIN_LABEL[s], s)
+        self.win_box.setCurrentIndex(WINDOWS.index(30))
+        self.win_box.currentIndexChanged.connect(self._on_win_box)
+        tb.addWidget(self.win_box)
+        tb.addWidget(QtWidgets.QLabel(tr("  Page: ")))
+        self.page_spin = QtWidgets.QSpinBox()
+        self.page_spin.setRange(1, 1)
+        self.page_spin.setKeyboardTracking(False)
+        self.page_spin.setMinimumWidth(70)
+        self.page_spin.valueChanged.connect(lambda n: self.wave.goto_page(n))
+        tb.addWidget(self.page_spin)
+        self.page_total = QtWidgets.QLabel(" / 1 ")
+        tb.addWidget(self.page_total)
+        self.filter_cb = QtWidgets.QCheckBox(tr("Show Filter"))
+        self.filter_cb.setChecked(True)
+        self.filter_cb.toggled.connect(self._toggle_filter)
+        tb.addWidget(self.filter_cb)
+        tb.addSeparator()
+        tb.addAction(tr("◀ Prev Event"), lambda: self.wave.jump_event(-1))
+        tb.addAction(tr("Next Event ▶"), lambda: self.wave.jump_event(1))
+        self.nav_box = QtWidgets.QComboBox()
+        self.nav_box.addItem(tr("All Types"), "")
+        for t in ("Obstructive Apnea", "Central Apnea", "Mixed Apnea", "Hypopnea", "Desaturation", "Arousal",
+                  "PLM", "RERA", "Snore", "Artifact", "Lights Off", "Lights On"):
+            self.nav_box.addItem(event_name(t), t)
+        self.nav_box.currentIndexChanged.connect(lambda i: setattr(self.wave, "nav_filter", self.nav_box.currentData()))
+        tb.addWidget(self.nav_box)
+        tb.addAction(tr("Lights Off"), lambda: self.wave.mark_at_center("Lights Off"))
+        tb.addAction(tr("Lights On"), lambda: self.wave.mark_at_center("Lights On"))
+        tb.addAction(tr("Undo"), self.wave.undo)
+        tb.addSeparator()
+        a_fit = tb.addAction(tr("Channels Fit"), lambda: self.wave.set_row_mode("fit"))
+        a_fit.setToolTip(tr("Fit all channels into one screen"))
+        a_auto = tb.addAction(tr("Channels Default"), lambda: self.wave.set_row_mode("auto"))
+        a_auto.setToolTip(tr("Keep each channel at a readable height; a scrollbar appears when they don't fit"))
+        tb.addAction(tr("Channel +"), lambda: self.wave.set_row_mode("bigger")).setToolTip(tr("Increase each channel's height"))
+        tb.addAction(tr("Channel −"), lambda: self.wave.set_row_mode("smaller")).setToolTip(tr("Decrease each channel's height"))
+        self.addToolBarBreak()
+        tb = self.addToolBar(tr("Scoring"))
+        tb.addWidget(QtWidgets.QLabel(tr(" Current Frame Stage: ")))
+        for s, key in ((0, "W"), (1, "1"), (2, "2"), (3, "3"), (4, "R")):
+            a = QtGui.QAction(stage_name(s), self)
+            a.setShortcut(key)
+            a.triggered.connect(lambda _=False, s=s: self.set_stage(s))
+            tb.addAction(a)
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        btn = QtWidgets.QToolButton(mb)
+        btn.setText("✕")
+        btn.setToolTip(tr("Close current data (Ctrl+W)"))
+        btn.setAutoRaise(True)
+        btn.setStyleSheet("QToolButton{font:bold 11pt 'Segoe UI';color:#555;padding:0 6px;}"
+                          "QToolButton:hover{background:#e81123;color:white;}")
+        btn.clicked.connect(self.close_data)
+        mb.setCornerWidget(btn, QtCore.Qt.TopRightCorner)
+        self.close_data_btn = btn
+        f = mb.addMenu(tr("File"))
+        f.addAction(tr("Open EDF…"), self.open_file, QtGui.QKeySequence.Open)
+        f.addAction(tr("Open External Device Data…"), self.open_external_device)
+        f.addAction(tr("Open Demo Data"), self.open_demo)
+        f.addSeparator()
+        f.addAction(tr("Save Scoring…"), self.save_scoring, QtGui.QKeySequence.Save)
+        f.addAction(tr("Load Scoring…"), self.load_scoring)
+        f.addAction(tr("Export Events CSV…"), self.export_csv)
+        f.addAction(tr("Export EDF…"), self.export_edf)
+        f.addSeparator()
+        f.addAction(tr("Close Data"), self.close_data, "Ctrl+W")
+        f.addAction(tr("Exit"), self.close)
+        a = mb.addMenu(tr("Analysis"))
+        a.addAction(tr("Channel Mapping…"), self.edit_mapping)
+        a.addAction(tr("Study Type (Diagnostic/Split/Titration/HSAT/MSLT/MWT/Pediatric)…"), self.edit_study)
+        a.addAction(tr("Auto Analyze…"), self.run_analysis, "F5")
+        a.addAction(tr("Recompute Metrics"), self._recalc)
+        a.addSeparator()
+        a.addAction(tr("Spectrum Analysis (FFT / Spectrogram)…"), self.show_spectrum, "F6")
+        a.addAction(tr("Overnight Trends…"), self.show_trends, "F7")
+        a.addAction(tr("PAP Titration Table…"), self.show_pap)
+        a.addAction(tr("MSLT / MWT Results…"), self.show_mslt)
+        a.addAction(tr("Split-Night Comparison…"), self.show_split)
+        a.addSeparator()
+        a.addAction(tr("Load Reference Scoring (another scorer)…"), self.load_reference)
+        a.addAction(tr("Inter-Scorer Agreement / κ…"), self.show_interscorer)
+        a.addSeparator()
+        a.addAction(tr("Generate PDF Report…"), self.make_report, "Ctrl+P")
+        pmenu = mb.addMenu(tr("Patient"))
+        pmenu.addAction(tr("Patient Info / Questionnaires (ESS, STOP-Bang)…"), self.edit_patient)
+        pmenu.addAction(tr("Study Database…"), self.show_db)
+        e = mb.addMenu(tr("Events"))
+        e.addAction(tr("Custom Event Types…"), self.custom_event)
+        e.addAction(tr("Repeat Last Event Type (default on drag)"), lambda: self.status.showMessage(
+            tr("New event default type: {t}", t=event_name(self.wave.new_event_type)), 4000))
+        v = mb.addMenu(tr("View"))
+        v.addAction(tr("Choose Visible Channels…"), self.choose_channels)
+        self._build_settings_menu(mb)
+        h = mb.addMenu(tr("Help"))
+        h.addAction(tr("Shortcuts"), lambda: QtWidgets.QMessageBox.information(self, tr("Shortcuts"),
+            tr("[Browse] Wheel = page · Ctrl+Wheel = change span · Shift+Wheel = single-channel gain · bottom scrollbar\n"
+               "  ←/→ half page · PgUp/PgDn/Space full page · Home/End · +/- span · ↑/↓ gain (all)\n"
+               "  Double-click blank area = jump to the 30s scoring page centered there · click overview to jump\n"
+               "[Marking] Left-drag → menu (filtered by channel, last type pinned to top)\n"
+               "  Click event to select · Delete to remove · drag event edges to resize · Ctrl+Z undo\n"
+               "  N / B next / previous event (toolbar can filter by type)\n"
+               "[Channels] Right-click a channel: gain / invert / reorder / hide / show all\n"
+               "[Staging] W 1 2 3 R set current frame and auto-advance\nF5 Analyze · F6 Spectrum · F7 Trends")))
+        h.addAction(tr("About"), lambda: QtWidgets.QMessageBox.about(self, tr("About"),
+            tr("SleepScope {version}\nSleep study (PSG / HSAT) analysis software.\n"
+               "Scoring rules follow the AASM Scoring Manual.\n"
+               "Results are for reference only and must be reviewed by a qualified professional.",
+               version=__version__)))
+
+    def _build_settings_menu(self, mb):
+        from ..i18n import available_languages, get_language, tr
+        s = mb.addMenu(tr("Settings"))
+        lang_menu = s.addMenu(tr("Language"))
+        group = QtGui.QActionGroup(self)
+        group.setExclusive(True)
+        for code, name in available_languages().items():
+            act = lang_menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(code == get_language())
+            act.triggered.connect(lambda _=False, c=code: self._on_set_language(c))
+            group.addAction(act)
+
+    def _on_set_language(self, code):
+        from ..i18n import set_language, tr
+        set_language(code)
+        QtWidgets.QMessageBox.information(self, tr("Language"),
+                                           tr("Restart required for language change to fully apply to all text."))
+
+    # ------------------------------------------------------------ 文件
+    def open_file(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "打开记录", "", "EDF 文件 (*.edf *.EDF);;所有文件 (*)")
+        if not p:
+            return
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            rec = read_edf(p)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Read Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        # 同目录下 *-Hypnogram.edf (Sleep-EDF 格式) 自动加载
+        base = os.path.dirname(p)
+        for fn in os.listdir(base):
+            if "hypnogram" in fn.lower() and fn.lower().endswith(".edf") and fn[:6] == os.path.basename(p)[:6]:
+                try:
+                    rec.annotations += read_edf(os.path.join(base, fn), load_channels=["__none__"]).annotations
+                except Exception:
+                    pass
+        self.load_recording(rec)
+
+    def open_external_device(self):
+        """打开外部设备数据：先选厂商，再选路径。目前仅 Nox 已实现，其余厂商为占位（见 io/devices.py）。"""
+        from ..io.devices import DEVICE_IMPORTERS
+        from .dialogs import DeviceImportDialog
+        dlg = DeviceImportDialog(self)
+        if not dlg.exec():
+            return
+        device_id = dlg.selected_device()
+        if device_id == "nox":
+            self._open_nox()
+        else:
+            label = DEVICE_IMPORTERS[device_id]["label"]
+            QtWidgets.QMessageBox.information(self, tr("Open External Device Data…"),
+                                               f"{label}: {tr('not supported yet')}")
+
+    def _open_nox(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, tr("Select Nox recording folder (containing .ndf files)"), "")
+        if not d:
+            return
+        from ..io.nox import is_nox_dir, nox_hypnogram, read_nox
+        if not is_nox_dir(d):
+            QtWidgets.QMessageBox.warning(self, "Nox", tr("No .ndf channel files found in that folder"))
+            return
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            rec = read_nox(d)
+            for s in rec.signals.values():
+                ok = np.isfinite(s.data)
+                if not ok.all():
+                    s.data = np.where(ok, s.data, np.nanmedian(s.data) if ok.any() else 0.0)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Read Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+        # 把 Nox 自身判读作为"对比判读"，可在 分析→判读一致性 中与 SleepScope 结果比较
+        hyp = nox_hypnogram(rec, rec.n_epochs)
+        self.reference = AnalysisResult(hyp, None, list(rec.annotations), {}, {}, {}, False)
+        self.status.showMessage(tr("Opened Nox recording: {n} channels, {m} Nox-scored events (set as reference scoring)",
+                                   n=len(rec.signals), m=len(rec.annotations)), 12000)
+
+    def _markers(self):
+        """把已标记的开关灯/伪迹带入重新分析（没有则用文件自带的，如 Nox 的分析起止）。"""
+        from ..model import Event
+        kinds = ("Lights Off", "Lights On", "Artifact")
+        src = [e for e in (self.result.events if self.result else []) if e.type in kinds and not e.info.get("auto")]
+        if not src and self.rec is not None:
+            src = [e for e in self.rec.annotations if e.type in kinds]
+        return [Event(e.type, e.start, e.duration, e.channel, dict(e.info)) for e in src]
+
+    def _show_overview(self, on):
+        """总览固定约 200 px，其余空间全部给波形；打开数据后立即生效，无需手动拖动。"""
+        self.overview.setVisible(on)
+        total = max(400, self.split.height())
+        top = 200 if on else 0
+        self.split.setSizes([top, total - top])
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QtCore.QTimer.singleShot(0, lambda: self._show_overview(self.rec is not None))
+
+    def close_data(self):
+        """关闭当前记录（软件保持运行）。"""
+        if self.rec is None:
+            return
+        if self.dirty and QtWidgets.QMessageBox.question(
+                self, tr("Close Data"), tr("Scoring not saved yet. Close anyway?")) != QtWidgets.QMessageBox.Yes:
+            return
+        self.rec, self.result, self.reference = None, None, None
+        self.mapping, self.dirty = {}, False
+        self.wave.rec = None
+        self.wave.result = None
+        self.wave.channels = []
+        self.wave.glw.clear()
+        self.wave.plots = []
+        self.wave.page_badge.setText("")
+        self.overview.clear()
+        self.overview.rec = None
+        self._show_overview(False)
+        self.ev_table.setRowCount(0)
+        self.metric_table.setRowCount(0)
+        self.page_spin.setRange(1, 1)
+        self.page_total.setText(" / 1 ")
+        self.pos_label.setText("")
+        self.cursor_label.setText("")
+        self.setWindowTitle(f"SleepScope {__version__}")
+        self.status.showMessage("已关闭数据", 4000)
+
+    def open_demo(self):
+        from ..synthetic import generate
+        from ..analysis.pipeline import respiratory_metrics, sleep_metrics
+        import numpy as np
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            rec, hyp, truth = generate(hours=7.5, seed=1)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+        # 演示数据自带真值（hyp/truth），不需要算法包即可展示总览/波形/事件编辑/报告，
+        # 让没装扩展分析插件的用户也能完整体验界面功能
+        mapping = self.mapping
+        metrics = dict(sleep_metrics(hyp))
+        dur = rec.duration
+        tst_h = (metrics.get("tst_min") or dur / 60) / 60
+        metrics["index_basis"] = "TST"
+        metrics["staging_method"] = "demo_truth"
+        metrics.update(respiratory_metrics(truth, hyp, None, tst_h, dur))
+        metrics["duration_h"] = dur / 3600
+        trends = {}
+        spo2_sig = rec.signals.get(mapping.get("spo2"))
+        if spo2_sig is not None:
+            trends["SpO2"] = (np.arange(len(spo2_sig.data)) / spo2_sig.fs, np.asarray(spo2_sig.data, float))
+        res = AnalysisResult(hyp, None, list(truth), trends, metrics, mapping, True)
+        self.result = res
+        self.wave.set_result(res)
+        self.overview.set_data(self.rec, res)
+        self._refresh_all()
+        self.status.showMessage(f"演示数据已加载（含真值事件/分期），AHI {metrics.get('ahi', 0):.1f}", 8000)
+
+    def load_recording(self, rec):
+        self.rec = rec
+        self.mapping = auto_map(list(rec.signals))
+        self.result = AnalysisResult(None, None, [], {}, {}, self.mapping, False)
+        self._setup_channels()
+        self.overview.set_data(rec, self.result)
+        self._show_overview(True)
+        self._refresh_all()
+        name = os.path.basename(rec.path) if rec.path else "演示数据"
+        self.setWindowTitle(f"SleepScope {__version__} — {name}")
+        self.status.showMessage(f"已加载 {len(rec.signals)} 个通道，时长 {fmt_hms(rec.duration)}。按 F5 自动分析。", 10000)
+
+    def _setup_channels(self, names=None):
+        rev = {v: k for k, v in self.mapping.items()}
+        if names is None:
+            mapped = [(self.mapping[r], r) for r in ROLE_ORDER if r in self.mapping]
+            others = [(n, "") for n in self.rec.signals if n not in rev]
+            chans = (mapped + others)[:16]
+        else:
+            chans = [(n, rev.get(n, "")) for n in names]
+        self.wave.set_recording(self.rec, chans)
+        self.wave.set_result(self.result)
+
+    def choose_channels(self):
+        if not self.rec:
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("显示通道")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lst = QtWidgets.QListWidget()
+        shown = {n for n, _ in self.wave.channels}
+        for n in self.rec.signals:
+            it = QtWidgets.QListWidgetItem(n)
+            it.setCheckState(QtCore.Qt.Checked if n in shown else QtCore.Qt.Unchecked)
+            lst.addItem(it)
+        lay.addWidget(lst)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec():
+            names = [lst.item(i).text() for i in range(lst.count()) if lst.item(i).checkState() == QtCore.Qt.Checked]
+            if names:
+                self._setup_channels(names)
+
+    def edit_mapping(self):
+        if not self.rec:
+            return
+        dlg = ChannelMapDialog(list(self.rec.signals), self.mapping, self)
+        if dlg.exec():
+            self.mapping = dlg.mapping()
+            self._setup_channels()
+
+    def save_scoring(self):
+        if not self.result:
+            return
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存判读结果", "", "判读文件 (*.sscore.json)")
+        if p:
+            save_scoring(p, self.result, self.rec.path)
+            self.dirty = False
+            self.status.showMessage("已保存", 4000)
+
+    def load_scoring(self):
+        if not self.rec:
+            return
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "加载判读结果", "", "判读文件 (*.sscore.json *.json)")
+        if p:
+            r = load_scoring(p)
+            if r.mapping:
+                self.mapping = r.mapping
+            self.result = r
+            self._recalc()
+
+    def export_csv(self):
+        if not self.result:
+            return
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出事件", "events.csv", "CSV (*.csv)")
+        if p:
+            export_events_csv(p, self.result.events)
+
+    def export_edf(self):
+        if not self.rec:
+            return
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出 EDF", "recording.edf", "EDF (*.edf)")
+        if p:
+            try:
+                write_edf(p, self.rec)
+                self.status.showMessage("已导出 EDF", 4000)
+            except Exception as ex:
+                QtWidgets.QMessageBox.warning(self, tr("Export Failed"), str(ex))
+
+    # ------------------------------------------------------------ 分析
+    def run_analysis(self):
+        if not self.rec:
+            QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please open a recording first"))
+            return
+        has_annot = any(e.type.lower().startswith("sleep stage") for e in self.rec.annotations)
+        dlg = AnalysisDialog(self, has_annot)
+        if not dlg.exec():
+            return
+        self.rule = dlg.rule.currentData()
+        self.progress.show()
+        self.worker = Worker(analyze, self.rec, self.mapping, rule=self.rule,
+                             use_annot_hyp=dlg.use_annot.isChecked(),
+                             pediatric=self.study.get("pediatric", False), split_s=self.study.get("split_s"),
+                             naps=self.study.get("naps"), nap_mode=self.study.get("nap_mode", "MSLT"))
+        self.worker.kw["staging"] = dlg.method.currentData()
+        self.worker.kw["markers"] = self._markers()
+        self.worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
+        self.worker.done.connect(self._analysis_done)
+        self.worker.failed.connect(self._analysis_failed)
+        self.worker.start()
+
+    def _analysis_failed(self, msg):
+        self.progress.hide()
+        if "BackendNotAvailable" in msg:
+            resp = QtWidgets.QMessageBox.question(
+                self, "未安装扩展分析插件",
+                "未安装扩展分析插件（sleepscope_algo），无法使用完整判读算法。\n\n"
+                "是否改用内置的基础分析器（公开标准方法，精度低于完整算法，仅供演示/框架自测）？",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+            if resp == QtWidgets.QMessageBox.Yes:
+                from ..analysis import basic_analyze
+                self.progress.show()
+                self.worker = Worker(basic_analyze, self.rec, self.mapping)
+                self.worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
+                self.worker.done.connect(self._analysis_done)
+                self.worker.failed.connect(lambda m: (self.progress.hide(),
+                                                       QtWidgets.QMessageBox.critical(self, tr("Basic Analysis Failed"), m)))
+                self.worker.start()
+            return
+        QtWidgets.QMessageBox.critical(self, tr("Analysis Failed"), msg)
+
+    def _analysis_done(self, res):
+        self.progress.hide()
+        self.result = res
+        self.mapping = res.mapping
+        self.wave.set_result(res)
+        self.overview.set_data(self.rec, res)
+        self._refresh_all()
+        m = res.metrics
+        try:
+            db_add({"path": self.rec.path or "demo", "date": self.rec.start_time.strftime("%Y-%m-%d") if self.rec.start_time else "",
+                    "name": self.patient.get("name", self.rec.patient), "id": self.patient.get("id", ""),
+                    "ahi": m.get("ahi"), "odi": m.get("odi"), "spo2_min": m.get("spo2_min")})
+        except Exception:
+            pass
+        self.status.showMessage(f"分析完成：AHI {m.get('ahi', 0):.1f} ({m.get('severity', '')})，"
+                                f"ODI {m.get('odi', 0):.1f}，事件 {len(res.events)} 个", 15000)
+
+    def _recalc(self):
+        if self.rec and self.result:
+            recompute_metrics(self.rec, self.result, self.rule)
+            tw = getattr(self, "trend_win", None)
+            if tw is not None and tw.isVisible():
+                tw.refresh(self.result)
+            self.wave.set_result(self.result)
+            self.overview.set_data(self.rec, self.result)
+            self._refresh_all()
+
+    def _on_edited(self):
+        self.dirty = True
+        self._recalc()
+
+    def set_stage(self, s):
+        if not self.rec:
+            return
+        if self.result.hypnogram is None:
+            self.result.hypnogram = np.full(self.rec.n_epochs, -1, int)
+        k = int(self.wave.t0 // EPOCH)
+        if k < len(self.result.hypnogram):
+            self.result.hypnogram[k] = s
+            self.result.hyp_is_auto = False
+            self._recalc()
+            if self.wave.win <= 30:
+                self.wave.page(1)
+
+    # ------------------------------------------------------------ 扩展功能
+    def edit_study(self):
+        if not self.rec:
+            return
+        dlg = StudyDialog(self.rec.duration, self)
+        if dlg.exec():
+            self.study = dlg.params()
+            self.status.showMessage(f"检查类型：{dlg.kind.currentText()}，按 F5 重新分析", 6000)
+
+    def edit_patient(self):
+        dlg = PatientDialog(self.patient, self)
+        if dlg.exec():
+            self.patient = dlg.info()
+            if self.result:
+                self.result.metrics["patient"] = self.patient
+
+    def show_db(self):
+        d = DatabaseDialog(self)
+        d.openPath.connect(self._open_db_path)
+        d.exec()
+
+    def _open_db_path(self, p):
+        if p == "demo":
+            self.open_demo()
+            return
+        if not os.path.exists(p):
+            QtWidgets.QMessageBox.warning(self, tr("Open Recording"), tr("Path does not exist; it may have been moved or deleted"))
+            return
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            from ..io.nox import is_nox_dir, read_nox
+            rec = read_nox(p) if os.path.isdir(p) and is_nox_dir(p) else read_edf(p)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Open Recording"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+
+    def custom_event(self):
+        d = CustomEventDialog(self)
+        if d.exec():
+            d.save()
+            self._on_ev_cat(self.ev_cat.currentIndex())
+
+    def _pick_channel(self, roles=("eeg",)):
+        names = list(self.rec.signals)
+        default = next((self.mapping[r] for r in roles if r in self.mapping), names[0])
+        n, ok = QtWidgets.QInputDialog.getItem(self, "选择通道", "通道：", names, names.index(default), False)
+        return n if ok else None
+
+    def show_spectrum(self):
+        if not self.rec:
+            return
+        ch = self._pick_channel(("eeg", "eog"))
+        if ch:
+            SpectrumWindow(self.rec, ch, self.wave.t0, self.wave.win,
+                           self.result.hypnogram if self.result else None, self).show()
+
+    def show_trends(self):
+        if self.result and self.result.trends:
+            self.trend_win = TrendWindow(self.result, self, self.rec)
+            self.trend_win.jumpTo.connect(lambda t: self.wave.set_window(t - self.wave.win / 2))
+            self.trend_win.show()
+
+    def show_pap(self):
+        rows = (self.result.metrics.get("pap_table") if self.result else None) or []
+        if not rows:
+            QtWidgets.QMessageBox.information(self, tr("PAP Titration"), tr("No PAP pressure channel found, or not yet analyzed"))
+            return
+        TableDialog("PAP 滴定", ["压力 cmH2O", "时间 min", "AHI", "CAI", "觉醒指数", "REM min", "平均SpO2", "最低SpO2"],
+                    [[r["pressure"], r["minutes"], r["ahi"], r["cai"], r["arousal_index"], r["rem_min"],
+                      r.get("spo2_mean"), r.get("spo2_min")] for r in rows],
+                    f"建议压力：{self.result.metrics.get('pap_optimal') or '未达标 (AHI<5 且 ≥15 min)'}", self).exec()
+
+    def show_mslt(self):
+        ms = self.result.metrics.get("mslt") if self.result else None
+        if not ms:
+            QtWidgets.QMessageBox.information(self, "MSLT/MWT", tr("Please select MSLT/MWT under Analysis → Study Type and analyze first"))
+            return
+        TableDialog(f"{ms['mode']} 结果", ["小睡", "睡眠潜伏期 min", "入睡", "REM 潜伏期 min", "SOREMP"],
+                    [[i + 1, n["latency_min"], "是" if n["slept"] else "否", n["rem_latency_min"], "是" if n["soremp"] else ""]
+                     for i, n in enumerate(ms["naps"])],
+                    f"平均睡眠潜伏期 {ms['mean_latency_min']:.1f} min，SOREMP {ms['n_soremp']} 次，入睡 {ms['n_slept']} 次", self).exec()
+
+    def show_split(self):
+        sp = self.result.metrics.get("split_night") if self.result else None
+        if not sp:
+            QtWidgets.QMessageBox.information(self, tr("Split Night"), tr("Please select split-night under Analysis → Study Type and analyze first"))
+            return
+        keys = ["tst_min", "sleep_efficiency", "rem_pct", "ahi", "oai", "cai", "hi", "odi", "arousal_index"]
+        TableDialog("分夜对比", ["段"] + keys, [[k] + [v.get(x) for x in keys] for k, v in sp.items()], parent=self).exec()
+
+    def load_reference(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "加载对比判读", "", "判读文件 (*.json)")
+        if p:
+            self.reference = load_scoring(p)
+            self.status.showMessage("已加载对比判读", 4000)
+
+    def show_interscorer(self):
+        if not self.result or self.result.hypnogram is None:
+            return
+        ref = self.reference
+        from ..analysis.backend import BackendNotAvailable, load_backend
+        try:
+            inter_scorer = load_backend().advanced.inter_scorer
+        except BackendNotAvailable as ex:
+            QtWidgets.QMessageBox.warning(self, tr("Agreement"), str(ex))
+            return
+        if ref is None or ref.hypnogram is None:
+            QtWidgets.QMessageBox.information(self, tr("Agreement"), tr("Please load another scoring result first (or a file with manual staging)"))
+            return
+        n = min(len(ref.hypnogram), len(self.result.hypnogram))
+        res = inter_scorer(self.result.hypnogram[:n], ref.hypnogram[:n], self.result.events, ref.events,
+                           types=["Obstructive Apnea", "Central Apnea", "Hypopnea", "Arousal", "Desaturation", "PLM"])
+        InterScorerDialog(res, self).exec()
+
+    def make_report(self):
+        if not self.result or not self.result.metrics:
+            QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please run auto analysis first"))
+            return
+        dlg = ReportDialog(self)
+        if not dlg.exec():
+            return
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存报告", "sleep_report.pdf", "PDF (*.pdf)")
+        if not p:
+            return
+        from ..report import build_report
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            build_report(p, self.rec, self.result, dlg.clinic.text(), dlg.doctor.text(), dlg.comments.toPlainText())
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Report Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(p))
+
+    # ------------------------------------------------------------ 刷新
+    def _sync_scale(self, s):
+        key = 0 if self.rec is not None and s >= self.rec.duration else int(round(s))
+        if key in WINDOWS:
+            self.win_box.blockSignals(True)
+            self.win_box.setCurrentIndex(WINDOWS.index(key))
+            self.win_box.blockSignals(False)
+
+    def _on_win_box(self, i):
+        if not self.rec:
+            return
+        w = WINDOWS[i] or self.rec.duration
+        if abs(self.wave.win - w) < 1e-6:
+            return
+        center = self.wave.t0 + self.wave.win / 2
+        self.wave.set_window((center // w) * w if WINDOWS[i] else 0, w)
+        self.wave.setFocus()
+
+    def _ev_row_selected(self):
+        rows = sorted({i.row() for i in self.ev_table.selectedIndexes()})
+        if len(rows) == 1 and rows[0] < len(getattr(self, "_shown_events", [])):
+            e = self._shown_events[rows[0]]
+            self.wave.selected = e
+            self.wave.refresh()
+
+    def eventFilter(self, obj, ev):
+        if obj is self.ev_table and ev.type() == QtCore.QEvent.KeyPress:
+            if ev.key() == QtCore.Qt.Key_Delete and self.result:
+                rows = sorted({i.row() for i in self.ev_table.selectedIndexes()}, reverse=True)
+                if rows:
+                    self.wave.push_undo()
+                    for r in rows:
+                        e = self._shown_events[r]
+                        if e in self.result.events:
+                            self.result.events.remove(e)
+                    self.wave.selected = None
+                    self._on_edited()
+                return True
+            if ev.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                r = self.ev_table.currentRow()
+                if r >= 0:
+                    self._jump_event_row(r, 0)
+                return True
+        return super().eventFilter(obj, ev)
+
+    def _toggle_filter(self, on):
+        self.wave.filter_on = on
+        self.wave.refresh()
+
+    def _on_window(self, t0, win):
+        self.overview.set_cursor(t0, win)
+        n_pages = getattr(self.wave, "n_pages", 1)
+        pg_no = getattr(self.wave, "page_no", 1)
+        self.page_spin.blockSignals(True)
+        self.page_spin.setRange(1, n_pages)
+        self.page_spin.setValue(pg_no)
+        self.page_spin.blockSignals(False)
+        self.page_total.setText(f" / {n_pages} ")
+        self._sync_scale(win)
+        k = int(t0 // EPOCH)
+        st = ""
+        if self.result and self.result.hypnogram is not None and k < len(self.result.hypnogram):
+            st = stage_name(int(self.result.hypnogram[k]))
+        n = self.rec.n_epochs if self.rec else 0
+        span = WIN_LABEL.get(int(win), "全部" if self.rec and win >= self.rec.duration else f"{win:.0f} 秒")
+        self.pos_label.setText(f"  第 {pg_no}/{n_pages} 页 ({span}/页)  帧 {k + 1}/{n}  "
+                               f"{fmt_hms(t0)}–{fmt_hms(t0 + win)}  分期: {st}  ")
+
+    def _refresh_all(self):
+        self._fill_events()
+        self._fill_metrics()
+        self._on_window(self.wave.t0, self.wave.win)
+
+    def _fill_events(self):
+        flt = self.ev_filter.currentData()
+        cat = EVENT_CATS[max(0, self.ev_cat.currentIndex())][1]
+        evs = [e for e in (self.result.events if self.result else [])
+               if (not flt or e.type == flt) and (cat is None or e.type in cat)]
+        n_ex = sum(1 for e in evs if e.info.get("excluded"))
+        self.ev_count.setText(f"{len(evs)} 个" + (f"（{n_ex} 个不参与分析）" if n_ex else ""))
+        self._shown_events = evs
+        self.ev_table.setRowCount(len(evs))
+        for i, e in enumerate(evs):
+            info = ", ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in e.info.items())
+            st = self.rec.start_time if self.rec else None
+            clock = fmt_hms(((st.hour * 3600 + st.minute * 60 + st.second) if st else 0) + e.start)
+            for j, txt in enumerate((clock, event_abbr(e.type), f"{e.duration:.0f}")):
+                it = QtWidgets.QTableWidgetItem(txt)
+                it.setToolTip(f"{event_name(e.type)}\n{info}")
+                if j == 1:
+                    it.setForeground(QtGui.QColor(*event_color(e.type)))
+                if e.info.get("excluded"):
+                    it.setForeground(QtGui.QColor(175, 175, 175))
+                    it.setToolTip("（伪迹/开关灯范围外，不参与分析）\n" + it.toolTip())
+                self.ev_table.setItem(i, j, it)
+        self.ev_table.resizeColumnsToContents()
+
+    def _on_ev_cat(self, i):
+        types = EVENT_CATS[i][1]
+        self.ev_filter.blockSignals(True)
+        self.ev_filter.clear()
+        self.ev_filter.addItem(tr("All"), "")
+        for t, cn in EVENT_CN.items():
+            if types is None or t in types:
+                self.ev_filter.addItem(f"{event_abbr(t)}  {event_name(t)}", t)
+        self.ev_filter.blockSignals(False)
+        if hasattr(self, "ev_count"):
+            self._fill_events()
+
+    def _jump_event_row(self, row, _col):
+        e = self._shown_events[row]
+        self.wave.select_event(e)
+
+    def _fill_metrics(self):
+        m = self.result.metrics if self.result else {}
+        rows = [(lab, m[k]) for k, lab in METRIC_ROWS if k in m and m[k] is not None]
+        for name, v in (m.get("by_position") or {}).items():
+            rows.append((f"{name} AHI", v["ahi"]))
+        self.metric_table.setRowCount(len(rows))
+        for i, (lab, v) in enumerate(rows):
+            if isinstance(v, (str, bool)):
+                txt = ("是" if v else "否") if isinstance(v, bool) else v
+            else:
+                txt = f"{v:.1f}" if np.isfinite(float(v)) else "—"
+            short, full = METRIC_ABBR.get(lab, (lab, lab))
+            a = QtWidgets.QTableWidgetItem(short)
+            a.setToolTip(full)
+            self.metric_table.setItem(i, 0, a)
+            b = QtWidgets.QTableWidgetItem(txt)
+            b.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            self.metric_table.setItem(i, 1, b)
+        self.metric_table.resizeColumnsToContents()
+
+    def closeEvent(self, ev):
+        if self.dirty and QtWidgets.QMessageBox.question(self, tr("Exit"), tr("Scoring not saved yet. Exit anyway?")) != QtWidgets.QMessageBox.Yes:
+            ev.ignore()
+            return
+        ev.accept()
