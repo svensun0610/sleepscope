@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sleepscope"
 version = "0.1.0"
-description = "Open-source PSG/HSAT sleep study viewer, manual scoring tool, EDF+/Nox converter and report generator"
+description = "Open-source desktop sleep study (PSG / HSAT) viewer, manual scoring tool, multi-device importer, and PDF report generator"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
