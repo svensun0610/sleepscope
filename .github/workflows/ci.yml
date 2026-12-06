@@ -30,7 +30,7 @@ jobs:
       - name: Install package
         run: pip install -e ".[dev]"
 
-      - name: Lint (ruff — functional-correctness rules only: unused/undefined names, syntax errors)
+      - name: "Lint (ruff — functional-correctness rules only: unused/undefined names, syntax errors)"
         run: ruff check sleepscope/ --select=F,E9
 
       - name: Run tests
