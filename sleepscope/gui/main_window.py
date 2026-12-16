@@ -11,10 +11,10 @@ from ..analysis import analyze, recompute_metrics
 from ..channels import auto_map
 from ..io.edf import read_edf, write_edf
 from ..i18n import tr
-from ..io.project import export_events_csv, load_scoring, save_scoring
+from ..io.project import export_events_csv, load_scoring, load_view_preset, save_scoring, save_view_preset
 from ..model import EPOCH, EVENT_CN, AnalysisResult, event_abbr, event_color, event_name, stage_name
 from ..utils import fmt_hms
-from .dialogs import AnalysisDialog, ChannelMapDialog, ReportDialog, Worker
+from .dialogs import AnalysisDialog, ChannelManagerDialog, ChannelMapDialog, ReportDialog, Worker
 from .overview import OverviewView
 from .tools_windows import (CustomEventDialog, DatabaseDialog, InterScorerDialog, PatientDialog,
                             SpectrumWindow, StudyDialog, TableDialog, TrendWindow, db_add,
@@ -181,6 +181,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wave.scaleChanged.connect(self._sync_scale)
         self.wave.cursorMoved.connect(lambda s: self.cursor_label.setText("  " + s + "  "))
         self.wave.showAllChannels.connect(lambda: self._setup_channels(list(self.rec.signals)[:24]) if self.rec else None)
+        self.wave.ampRefToggled.connect(self._sync_amp_ref_action)
         self.overview.jumpTo.connect(lambda t: self.wave.set_window(t - self.wave.win / 2))
         self.ev_table.installEventFilter(self)
         self.ev_table.itemSelectionChanged.connect(self._ev_row_selected)
@@ -208,14 +209,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.win_box.setCurrentIndex(WINDOWS.index(30))
         self.win_box.currentIndexChanged.connect(self._on_win_box)
         tb.addWidget(self.win_box)
-        tb.addWidget(QtWidgets.QLabel(tr("  Page: ")))
+        tb.addWidget(QtWidgets.QLabel(tr("  Frame: ")))
         self.page_spin = QtWidgets.QSpinBox()
         self.page_spin.setRange(1, 1)
         self.page_spin.setKeyboardTracking(False)
         self.page_spin.setMinimumWidth(70)
-        self.page_spin.valueChanged.connect(lambda n: self.wave.goto_page(n))
+        self.page_spin.valueChanged.connect(lambda n: self.wave.goto_frame(n))
         tb.addWidget(self.page_spin)
-        self.page_total = QtWidgets.QLabel(" / 1 ")
+        self.page_total = QtWidgets.QLabel(" / 1 帧")
         tb.addWidget(self.page_total)
         self.filter_cb = QtWidgets.QCheckBox(tr("Show Filter"))
         self.filter_cb.setChecked(True)
@@ -298,6 +299,14 @@ class MainWindow(QtWidgets.QMainWindow):
             tr("New event default type: {t}", t=event_name(self.wave.new_event_type)), 4000))
         v = mb.addMenu(tr("View"))
         v.addAction(tr("Choose Visible Channels…"), self.choose_channels)
+        v.addSeparator()
+        self.amp_ref_action = v.addAction(tr("EEG ±37.5µV Reference Lines"))
+        self.amp_ref_action.setCheckable(True)
+        self.amp_ref_action.setChecked(True)
+        self.amp_ref_action.toggled.connect(self._toggle_amp_ref)
+        v.addSeparator()
+        v.addAction(tr("Save View Preset…"), self.save_view_preset)
+        v.addAction(tr("Load View Preset…"), self.load_view_preset)
         self._build_settings_menu(mb)
         h = mb.addMenu(tr("Help"))
         h.addAction(tr("Shortcuts"), lambda: QtWidgets.QMessageBox.information(self, tr("Shortcuts"),
@@ -308,6 +317,8 @@ class MainWindow(QtWidgets.QMainWindow):
                "  Click event to select · Delete to remove · drag event edges to resize · Ctrl+Z undo\n"
                "  N / B next / previous event (toolbar can filter by type)\n"
                "[Channels] Right-click a channel: gain / invert / reorder / hide / show all\n"
+               "  Autoscale / Filter Parameters… (per-channel filter override) / Save & Load View Preset\n"
+               "[Measure] Ctrl+Left-drag on a channel: Δt (and frequency for periodic signals) and Δamplitude\n"
                "[Staging] W 1 2 3 R set current frame and auto-advance\nF5 Analyze · F6 Spectrum · F7 Trends")))
         h.addAction(tr("About"), lambda: QtWidgets.QMessageBox.about(self, tr("About"),
             tr("SleepScope {version}\nSleep study (PSG / HSAT) analysis software.\n"
@@ -440,7 +451,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ev_table.setRowCount(0)
         self.metric_table.setRowCount(0)
         self.page_spin.setRange(1, 1)
-        self.page_total.setText(" / 1 ")
+        self.page_total.setText(" / 1 帧")
         self.pos_label.setText("")
         self.cursor_label.setText("")
         self.setWindowTitle(f"SleepScope {__version__}")
@@ -475,7 +486,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wave.set_result(res)
         self.overview.set_data(self.rec, res)
         self._refresh_all()
-        self.status.showMessage(f"演示数据已加载（含真值事件/分期），AHI {metrics.get('ahi', 0):.1f}", 8000)
+        self.status.showMessage(f"{tr('Demo Data')} loaded (with ground‑truth events/staging), AHI {metrics.get('ahi', 0):.1f}", 8000)
 
     def load_recording(self, rec):
         self.rec = rec
@@ -485,7 +496,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.overview.set_data(rec, self.result)
         self._show_overview(True)
         self._refresh_all()
-        name = os.path.basename(rec.path) if rec.path else "演示数据"
+        name = os.path.basename(rec.path) if rec.path else tr("Demo Data")
         self.setWindowTitle(f"SleepScope {__version__} — {name}")
         self.status.showMessage(f"已加载 {len(rec.signals)} 个通道，时长 {fmt_hms(rec.duration)}。按 F5 自动分析。", 10000)
 
@@ -503,24 +514,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def choose_channels(self):
         if not self.rec:
             return
-        dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("显示通道")
-        lay = QtWidgets.QVBoxLayout(dlg)
-        lst = QtWidgets.QListWidget()
-        shown = {n for n, _ in self.wave.channels}
-        for n in self.rec.signals:
-            it = QtWidgets.QListWidgetItem(n)
-            it.setCheckState(QtCore.Qt.Checked if n in shown else QtCore.Qt.Unchecked)
-            lst.addItem(it)
-        lay.addWidget(lst)
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        bb.accepted.connect(dlg.accept)
-        bb.rejected.connect(dlg.reject)
-        lay.addWidget(bb)
+        dlg = ChannelManagerDialog(self.rec, self.mapping, self.wave, self)
         if dlg.exec():
-            names = [lst.item(i).text() for i in range(lst.count()) if lst.item(i).checkState() == QtCore.Qt.Checked]
-            if names:
-                self._setup_channels(names)
+            channels, gains, inverted, chan_filters, mapping = dlg.result_value()
+            if not channels:
+                QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please keep at least one channel visible"))
+                return
+            self.mapping = mapping
+            self.wave.set_channel_config(channels, gains, inverted, chan_filters, full_order=dlg.row_order)
 
     def edit_mapping(self):
         if not self.rec:
@@ -549,6 +550,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.mapping = r.mapping
             self.result = r
             self._recalc()
+
+    def save_view_preset(self):
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, tr("Save View Preset…"), "", "View Preset (*.view.json)")
+        if p:
+            preset = self.wave.collect_view_preset()
+            save_view_preset(p, preset["gains"], preset["inverted"], preset["chan_filters"],
+                             preset["channel_order"], preset["row_mode"])
+            self.status.showMessage(tr("View preset saved"), 4000)
+
+    def load_view_preset(self):
+        if not self.rec:
+            return
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("Load View Preset…"), "", "View Preset (*.view.json *.json)")
+        if p:
+            preset = load_view_preset(p)
+            self.wave.apply_view_preset(preset)
+            self.status.showMessage(tr("View preset loaded"), 4000)
 
     def export_csv(self):
         if not self.result:
@@ -651,8 +669,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.result.hypnogram[k] = s
             self.result.hyp_is_auto = False
             self._recalc()
+            # 标完当前帧后前进到下一帧；若下一帧不在可见范围内，才滚动/翻页
             if self.wave.win <= 30:
-                self.wave.page(1)
+                next_start = (k + 1) * EPOCH
+                visible_end = self.wave.t0 + self.wave._visible_secs()
+                if next_start >= visible_end - 1e-6:
+                    self.wave.page(1)
 
     # ------------------------------------------------------------ 扩展功能
     def edit_study(self):
@@ -724,7 +746,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not rows:
             QtWidgets.QMessageBox.information(self, tr("PAP Titration"), tr("No PAP pressure channel found, or not yet analyzed"))
             return
-        TableDialog("PAP 滴定", ["压力 cmH2O", "时间 min", "AHI", "CAI", "觉醒指数", "REM min", "平均SpO2", "最低SpO2"],
+        TableDialog(tr("PAP Titration"), ["压力 cmH2O", "时间 min", "AHI", "CAI", "觉醒指数", "REM min", "平均SpO2", "最低SpO2"],
                     [[r["pressure"], r["minutes"], r["ahi"], r["cai"], r["arousal_index"], r["rem_min"],
                       r.get("spo2_mean"), r.get("spo2_min")] for r in rows],
                     f"建议压力：{self.result.metrics.get('pap_optimal') or '未达标 (AHI<5 且 ≥15 min)'}", self).exec()
@@ -732,9 +754,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_mslt(self):
         ms = self.result.metrics.get("mslt") if self.result else None
         if not ms:
-            QtWidgets.QMessageBox.information(self, "MSLT/MWT", tr("Please select MSLT/MWT under Analysis → Study Type and analyze first"))
+            QtWidgets.QMessageBox.information(self, "MSLT / MWT", tr("Please select MSLT/MWT under Analysis → Study Type and analyze first"))
             return
-        TableDialog(f"{ms['mode']} 结果", ["小睡", "睡眠潜伏期 min", "入睡", "REM 潜伏期 min", "SOREMP"],
+        TableDialog(tr("{mode} Results", mode=ms['mode']), ["小睡", "睡眠潜伏期 min", "入睡", "REM 潜伏期 min", "SOREMP"],
                     [[i + 1, n["latency_min"], "是" if n["slept"] else "否", n["rem_latency_min"], "是" if n["soremp"] else ""]
                      for i, n in enumerate(ms["naps"])],
                     f"平均睡眠潜伏期 {ms['mean_latency_min']:.1f} min，SOREMP {ms['n_soremp']} 次，入睡 {ms['n_slept']} 次", self).exec()
@@ -745,7 +767,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, tr("Split Night"), tr("Please select split-night under Analysis → Study Type and analyze first"))
             return
         keys = ["tst_min", "sleep_efficiency", "rem_pct", "ahi", "oai", "cai", "hi", "odi", "arousal_index"]
-        TableDialog("分夜对比", ["段"] + keys, [[k] + [v.get(x) for x in keys] for k, v in sp.items()], parent=self).exec()
+        TableDialog(tr("Split-night Comparison"), ["段"] + keys, [[k] + [v.get(x) for x in keys] for k, v in sp.items()], parent=self).exec()
 
     def load_reference(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "加载对比判读", "", "判读文件 (*.json)")
@@ -841,15 +863,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wave.filter_on = on
         self.wave.refresh()
 
+    def _toggle_amp_ref(self, on):
+        self.wave.show_amp_ref = on
+        self.wave.refresh()
+
+    def _sync_amp_ref_action(self, on):
+        """通道右键菜单切换了辅助线开关后，同步 View 菜单里的勾选状态（反向不需要同步，
+        因为 _toggle_amp_ref 本身就是 View 菜单勾选变化时调用的）。"""
+        self.amp_ref_action.blockSignals(True)
+        self.amp_ref_action.setChecked(on)
+        self.amp_ref_action.blockSignals(False)
+
     def _on_window(self, t0, win):
         self.overview.set_cursor(t0, win)
-        n_pages = getattr(self.wave, "n_pages", 1)
-        pg_no = getattr(self.wave, "page_no", 1)
+        n_frames = getattr(self.wave, "n_frames", 1)
+        cur_frame = getattr(self.wave, "cur_frame_no", 1)
         self.page_spin.blockSignals(True)
-        self.page_spin.setRange(1, n_pages)
-        self.page_spin.setValue(pg_no)
+        self.page_spin.setRange(1, n_frames)
+        self.page_spin.setValue(cur_frame)
         self.page_spin.blockSignals(False)
-        self.page_total.setText(f" / {n_pages} ")
+        self.page_total.setText(f" / {n_frames} 帧")
         self._sync_scale(win)
         k = int(t0 // EPOCH)
         st = ""
@@ -857,7 +890,7 @@ class MainWindow(QtWidgets.QMainWindow):
             st = stage_name(int(self.result.hypnogram[k]))
         n = self.rec.n_epochs if self.rec else 0
         span = WIN_LABEL.get(int(win), "全部" if self.rec and win >= self.rec.duration else f"{win:.0f} 秒")
-        self.pos_label.setText(f"  第 {pg_no}/{n_pages} 页 ({span}/页)  帧 {k + 1}/{n}  "
+        self.pos_label.setText(f"  第 {cur_frame}/{n_frames} 帧 ({span}/屏)  帧 {k + 1}/{n}  "
                                f"{fmt_hms(t0)}–{fmt_hms(t0 + win)}  分期: {st}  ")
 
     def _refresh_all(self):

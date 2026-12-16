@@ -40,3 +40,33 @@ def export_events_csv(path, events):
                         f"{e.duration:.2f}", e.channel,
                         "; ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
                                   for k, v in e.info.items())])
+
+
+def save_view_preset(path, gains, inverted, chan_filters, channel_order, row_mode="auto"):
+    """保存波形查看预设：通道增益/反相/滤波覆盖/通道顺序与可见性/行高模式。
+
+    用于硬件联调场景——同一路通道反复插拔测试时，不用每次重新调一遍增益和滤波参数。
+    """
+    data = {
+        "format": "sleepscope-viewpreset-1",
+        "gains": dict(gains),
+        "inverted": sorted(inverted),
+        "chan_filters": dict(chan_filters),
+        "channel_order": list(channel_order),
+        "row_mode": row_mode,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+def load_view_preset(path):
+    """加载波形查看预设。返回 dict，字段缺失时给出合理默认值（兼容未来格式扩展）。"""
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    return {
+        "gains": d.get("gains", {}),
+        "inverted": set(d.get("inverted", [])),
+        "chan_filters": d.get("chan_filters", {}),
+        "channel_order": d.get("channel_order", []),
+        "row_mode": d.get("row_mode", "auto"),
+    }

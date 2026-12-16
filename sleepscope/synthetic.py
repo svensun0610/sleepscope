@@ -100,8 +100,10 @@ def generate(hours=7.5, seed=1, severity=20.0):
         if s0 < last_end + 25:
             continue
         d = float(rng.uniform(12, 35))
-        kind = rng.choice(["Obstructive Apnea", "Hypopnea", "Hypopnea", "Central Apnea", "Mixed Apnea"],
-                          p=[0.35, 0.25, 0.2, 0.1, 0.1])
+        kind = rng.choice(["Obstructive Apnea", "Hypopnea", "Hypopnea", "Central Apnea", "Mixed Apnea", "RERA"],
+                          p=[0.32, 0.23, 0.18, 0.09, 0.09, 0.09])
+        if kind == "RERA":
+            d = min(d, 20.0)   # RERA 持续时间一般较短，须在计算 a/b 前就定下来
         a, b = int(s0 * fs_r), int((s0 + d) * fs_r)
         if kind == "Hypopnea":
             amp_flow[a:b] = 0.4
@@ -112,6 +114,11 @@ def generate(hours=7.5, seed=1, severity=20.0):
         elif kind == "Central Apnea":
             amp_flow[a:b] = 0.03
             amp_eff[a:b] = 0.03
+        elif kind == "RERA":
+            # RERA 特征：气流轻度下降（不满足暂停/低通气幅度标准）+ 呼吸努力进行性增大
+            # （对抗上气道阻力），以觉醒结束——不触发显著氧减（恢复性大呼吸振幅调低）
+            amp_flow[a:b] = 0.8
+            amp_eff[a:b] = np.linspace(1.0, 1.8, b - a)
         else:
             mid = (a + b) // 2
             amp_flow[a:b] = 0.03
@@ -119,7 +126,7 @@ def generate(hours=7.5, seed=1, severity=20.0):
             thor_phase[mid:b] = np.pi
         # 事件后的恢复性大呼吸
         amp_flow[b:b + int(6 * fs_r)] = 1.6
-        drop = rng.uniform(3.5, 9) if kind != "Hypopnea" else rng.uniform(3.5, 6)
+        drop = rng.uniform(0.5, 1.5) if kind == "RERA" else (rng.uniform(3.5, 9) if kind != "Hypopnea" else rng.uniform(3.5, 6))
         i0, i1 = int(s0 + d * 0.5), int(s0 + d + 15)
         prof = np.concatenate([np.linspace(0, drop, max(1, int(s0 + d + 8) - i0)),
                                np.linspace(drop, 0, max(1, i1 - int(s0 + d + 8)))])

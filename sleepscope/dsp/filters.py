@@ -53,3 +53,16 @@ def display_filter(x, fs, role, mains=50.0):
     if role in ("eeg", "eog", "emg_chin", "leg", "ecg"):
         y = notch(y, fs, mains)
     return y
+
+
+def display_filter_custom(x, fs, lo, hi, notch_on=False, mains=50.0):
+    """按显式参数滤波（而非按通道角色查默认值），用于每通道独立可调滤波参数。
+
+    lo/hi 为 None 时表示该侧不设截止（即只做低通/只做高通/完全不滤波）。
+    """
+    lo = 0.0 if lo is None else float(lo)
+    hi = fs / 2.0 if hi is None else float(hi)
+    y = bandpass(x, fs, lo, hi, order=2)
+    if notch_on:
+        y = notch(y, fs, mains)
+    return y

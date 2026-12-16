@@ -252,9 +252,9 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
     except Exception:
         pass
     if S("etco2") is not None:
-        hv, tr, stt = adv.detect_hypoventilation(S("etco2"), hyp)
+        hv, co2_tr, stt = adv.detect_hypoventilation(S("etco2"), hyp)
         events += hv
-        trends["CO2 (mmHg)"] = tr
+        trends["CO2 (mmHg)"] = co2_tr
         metrics.update(stt)
     flow_for_ve = None
     if S("flow") is not None:

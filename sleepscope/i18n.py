@@ -30,7 +30,7 @@ TRANSLATIONS = {
         "◀ Prev Page": "◀ 上一页",
         "Next Page ▶": "下一页 ▶",
         " Window: ": " 窗口: ",
-        "  Page: ": "  页码: ",
+        "  Frame: ": "  帧: ",
         "Show Filter": "显示滤波",
         "Main Toolbar": "主工具栏",
         "Navigation": "浏览导航",
@@ -71,6 +71,24 @@ TRANSLATIONS = {
         # ---- 菜单：视图 ----
         "View": "视图",
         "Choose Visible Channels…": "选择显示通道…",
+        # ---- 通道管理器弹窗 ----
+        "▲▼ to reorder · check \"Show\" to display · set type/gain/filter per channel":
+            "▲▼ 调整顺序 · 勾选\"显示\"控制是否显示 · 可逐通道设置类型/增益/滤波",
+        "Show": "显示",
+        "Type": "类型",
+        "Channel Name": "通道名称",
+        "Gain": "增益",
+        "Invert": "反相",
+        "High-pass (Hz)": "高通 (Hz)",
+        "Low-pass (Hz)": "低通 (Hz)",
+        "Notch": "陷波",
+        "Reset": "重置",
+        "Select All": "全选",
+        "Select None": "全不选",
+        "▲ Move Selected Up": "▲ 上移选中项",
+        "▼ Move Selected Down": "▼ 下移选中项",
+        "(Unassigned)": "（未分配）",
+        "Please keep at least one channel visible": "请至少保留一个通道显示",
         # ---- 菜单：帮助 ----
         "Help": "帮助",
         "Shortcuts": "快捷键",
@@ -101,22 +119,8 @@ TRANSLATIONS = {
         "Lights Off": "关灯", "Lights On": "开灯",
         # ---- 帮助/设置 ----
         "About": "关于",
-        "[Browse] Wheel = page · Ctrl+Wheel = change span · Shift+Wheel = single-channel gain · bottom scrollbar\n"
-        "  ←/→ half page · PgUp/PgDn/Space full page · Home/End · +/- span · ↑/↓ gain (all)\n"
-        "  Double-click blank area = jump to the 30s scoring page centered there · click overview to jump\n"
-        "[Marking] Left-drag → menu (filtered by channel, last type pinned to top)\n"
-        "  Click event to select · Delete to remove · drag event edges to resize · Ctrl+Z undo\n"
-        "  N / B next / previous event (toolbar can filter by type)\n"
-        "[Channels] Right-click a channel: gain / invert / reorder / hide / show all\n"
-        "[Staging] W 1 2 3 R set current frame and auto-advance\nF5 Analyze · F6 Spectrum · F7 Trends":
-            "【浏览】滚轮 翻页 · Ctrl+滚轮 改跨度 · Shift+滚轮 单通道增益 · 底部滚动条\n"
-            "  ←/→ 半页 · PgUp/PgDn/空格 整页 · Home/End · +/- 跨度 · ↑/↓ 全部增益\n"
-            "  双击空白 = 以该点为中心进入 30 s 判读页 · 点击上方总览跳转\n"
-            "【标记】左键拖选 → 菜单(按通道过滤，上次类型置顶)\n"
-            "  点击事件选中 · Delete 删除 · 拖动事件边缘调整起止 · Ctrl+Z 撤销\n"
-            "  N / B 下一个 / 上一个事件（工具栏可按类型筛选）\n"
-            "【通道】右键通道：增益 / 反相 / 上下移 / 隐藏 / 显示全部\n"
-            "【分期】W 1 2 3 R 设置当前帧并自动前进\nF5 分析 · F6 频谱 · F7 趋势",
+                '[Browse] Wheel = page · Ctrl+Wheel = change span · Shift+Wheel = single-channel gain · bottom scrollbar\n  ←/→ half page · PgUp/PgDn/Space full page · Home/End · +/- span · ↑/↓ gain (all)\n  Double-click blank area = jump to the 30s scoring page centered there · click overview to jump\n[Marking] Left-drag → menu (filtered by channel, last type pinned to top)\n  Click event to select · Delete to remove · drag event edges to resize · Ctrl+Z undo\n  N / B next / previous event (toolbar can filter by type)\n[Channels] Right-click a channel: gain / invert / reorder / hide / show all\n  Autoscale / Filter Parameters… (per-channel filter override) / Save & Load View Preset\n[Measure] Ctrl+Left-drag on a channel: Δt (and frequency for periodic signals) and Δamplitude\n[Staging] W 1 2 3 R set current frame and auto-advance\nF5 Analyze · F6 Spectrum · F7 Trends':
+            '【浏览】滚轮 翻页 · Ctrl+滚轮 改跨度 · Shift+滚轮 单通道增益 · 底部滚动条\n  ←/→ 半页 · PgUp/PgDn/空格 整页 · Home/End · +/- 跨度 · ↑/↓ 全部增益\n  双击空白 = 以该点为中心进入 30 s 判读页 · 点击上方总览跳转\n【标记】左键拖选 → 菜单(按通道过滤，上次类型置顶)\n  点击事件选中 · Delete 删除 · 拖动事件边缘调整起止 · Ctrl+Z 撤销\n  N / B 下一个 / 上一个事件（工具栏可按类型筛选）\n【通道】右键通道：增益 / 反相 / 上下移 / 隐藏 / 显示全部\n  自动增益 / 滤波参数…(每通道独立滤波覆盖) / 保存与加载查看预设\n【测量】Ctrl+左键拖拽通道：Δt(周期信号附带换算频率)与Δ幅度\n【分期】W 1 2 3 R 设置当前帧并自动前进\nF5 分析 · F6 频谱 · F7 趋势',
         "SleepScope {version}\nSleep study (PSG / HSAT) analysis software.\n"
         "Scoring rules follow the AASM Scoring Manual.\n"
         "Results are for reference only and must be reviewed by a qualified professional.":
@@ -160,6 +164,20 @@ TRANSLATIONS = {
         "AASM 4% (1B/CMS)": "AASM 4% (1B/CMS)",
         "Hypopnea without desat/arousal requirement (research criteria)": "低通气不要求氧减/觉醒（研究口径）",
         "Pediatric Criteria": "儿童标准",
+        # ---- 单通道滤波参数对话框 ----
+        "Filter Parameters": "滤波参数",
+        "Mains Notch Filter (50/60 Hz)": "工频陷波 (50/60 Hz)",
+        "High-pass (low cutoff)": "高通截止（下限）",
+        "Low-pass (high cutoff)": "低通截止（上限）",
+        "Role Default": "角色默认值",
+        "Restore Default": "恢复默认",
+        # ---- 查看预设 ----
+        "Save View Preset…": "保存查看预设…",
+        "Load View Preset…": "加载查看预设…",
+        "View preset saved": "查看预设已保存",
+        "View preset loaded": "查看预设已加载",
+        # ---- 脑电幅度辅助线 ----
+        "EEG ±37.5µV Reference Lines": "脑电 ±37.5µV 辅助线",
         # ---- PDF 报告 ----
         ' Suggests positional OSA.': ' 提示体位相关性 OSA。',
         '% of TST': '占 TST (%)',
@@ -248,9 +266,21 @@ TRANSLATIONS = {
         'Time in Bed': '总记录时间',
         'Tonic': '紧张',
         'Total Sleep Time (TST)': '总睡眠时间 TST',
-        'Type': '类型',
         'Ventilatory Burden': '通气负荷',
         'WASO': '入睡后清醒 WASO',
+        # ---- 检查类型下拉框 ----
+        "PSG Diagnostic": "PSG 诊断",
+        "Split-night": "分夜 Split-night",
+        "HSAT (Home Sleep Apnea Test)": "HSAT 家庭睡眠呼吸监测",
+        "MSLT (Multiple Sleep Latency Test)": "MSLT 多次睡眠潜伏期",
+        "MWT (Maintenance of Wakefulness Test)": "MWT 清醒维持",
+        "Pediatric scoring criteria (AASM Pediatric)": "儿童判读标准 (AASM Pediatric)",
+        # ---- 检查类型对话框的其他标签 ----
+        "Split-night switch (from start)": "分夜切换(距开始)",
+        "Nap start times (from study start)": "小睡开始时间(距记录开始)，逗号分隔，可写 1.5h / 90m / 5400",
+        "Nap start times": "小睡开始时刻",
+        # ---- 表格对话框标题（"PAP Titration" 已在上方"分析"部分定义，"{mode} Results" 在本字典末尾）----
+        "Split-night Comparison": "分夜对比",
         'Yes': '是',
         '{mode} Results': '{mode} 结果',
     },

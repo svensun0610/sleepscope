@@ -10,6 +10,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 from scipy import signal as ss
 
+from ..i18n import tr
 from ..model import EPOCH, EVENT_COLORS, EVENT_CN, EVENT_ROLE
 from ..utils import fmt_hms, to_microvolts
 
@@ -32,7 +33,7 @@ ESS_Q = ["坐着阅读时", "看电视时", "在公共场所坐着不动(如剧�
 class PatientDialog(QtWidgets.QDialog):
     def __init__(self, info: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("患者信息与问卷")
+        self.setWindowTitle(tr("Patient Info / Questionnaires (ESS, STOP-Bang)…"))
         tabs = QtWidgets.QTabWidget()
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(tabs)
@@ -107,21 +108,21 @@ class StudyDialog(QtWidgets.QDialog):
 
     def __init__(self, duration, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("检查类型")
+        self.setWindowTitle(tr("Study Type (Diagnostic/Split/Titration/HSAT/MSLT/MWT/Pediatric)…"))
         f = QtWidgets.QFormLayout(self)
         self.kind = QtWidgets.QComboBox()
-        for k in ("PSG 诊断", "分夜 Split-night", "PAP 滴定", "HSAT 家庭睡眠呼吸监测", "MSLT 多次睡眠潜伏期", "MWT 清醒维持"):
-            self.kind.addItem(k)
-        f.addRow("类型", self.kind)
-        self.ped = QtWidgets.QCheckBox("儿童判读标准 (AASM Pediatric)")
+        for k in ("PSG Diagnostic", "Split-night", "PAP Titration", "HSAT (Home Sleep Apnea Test)", "MSLT (Multiple Sleep Latency Test)", "MWT (Maintenance of Wakefulness Test)"):
+            self.kind.addItem(tr(k))
+        f.addRow(tr("Type"), self.kind)
+        self.ped = QtWidgets.QCheckBox(tr("Pediatric scoring criteria (AASM Pediatric)"))
         f.addRow(self.ped)
         self.split = QtWidgets.QTimeEdit()
         self.split.setDisplayFormat("HH:mm:ss")
         self.split.setTime(QtCore.QTime(0, 0).addSecs(int(duration / 2)))
-        f.addRow("分夜切换(距开始)", self.split)
+        f.addRow(tr("Split-night switch (from start)"), self.split)
         self.naps = QtWidgets.QLineEdit("0,2h,4h,6h,8h")
-        self.naps.setToolTip("小睡开始时间(距记录开始)，逗号分隔，可写 1.5h / 90m / 5400")
-        f.addRow("小睡开始时刻", self.naps)
+        self.naps.setToolTip(tr("Nap start times (from study start)"))
+        f.addRow(tr("Nap start times"), self.naps)
         self.nap_len = QtWidgets.QSpinBox()
         self.nap_len.setRange(10, 60)
         self.nap_len.setValue(20)
@@ -153,7 +154,7 @@ class SpectrumWindow(QtWidgets.QDialog):
 
     def __init__(self, rec, ch_name, t0, win, hyp=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"频谱分析 — {ch_name}")
+        self.setWindowTitle(f"{tr('Spectrum Analysis (FFT / Spectrogram)…')} — {ch_name}")
         self.resize(1100, 750)
         s = rec.signals[ch_name]
         x = to_microvolts(s)
@@ -190,13 +191,13 @@ class SpectrumWindow(QtWidgets.QDialog):
         # 3) 频段相对功率趋势
         p3 = glw.addPlot(row=2, col=0, title="频段相对功率")
         p3.addLegend()
-        tr = getattr(np, "trapezoid", None) or np.trapz
-        tot = tr(P[:, (f >= 0.5) & (f <= 30)], f[(f >= 0.5) & (f <= 30)], axis=1) + 1e-12
+        trapz = getattr(np, "trapezoid", None) or np.trapz   # 梯形积分；不能叫 tr，会遮住翻译函数 tr()
+        tot = trapz(P[:, (f >= 0.5) & (f <= 30)], f[(f >= 0.5) & (f <= 30)], axis=1) + 1e-12
         th = np.arange(n_ep) * EPOCH / 3600
         for name, lo, hi, c in (("δ", 0.5, 4, (40, 40, 200)), ("θ", 4, 8, (40, 160, 40)), ("α", 8, 12, (230, 150, 0)),
                                 ("σ", 11, 16, (190, 0, 190)), ("β", 16, 30, (200, 40, 40))):
             mm = (f >= lo) & (f < hi)
-            v = tr(P[:, mm], f[mm], axis=1) / tot
+            v = trapz(P[:, mm], f[mm], axis=1) / tot
             from scipy.ndimage import uniform_filter1d
             p3.plot(th, uniform_filter1d(v, 5), pen=pg.mkPen(c, width=1.5), name=name)
         p3.setXLink(p2)
@@ -214,7 +215,7 @@ class TrendWindow(QtWidgets.QDialog):
 
     def __init__(self, result, parent=None, rec=None):
         super().__init__(parent)
-        self.setWindowTitle("整夜趋势")
+        self.setWindowTitle(tr("Overnight Trends…"))
         self.resize(1200, 800)
         self.setModal(False)
         self.rec = rec
@@ -284,7 +285,7 @@ class TrendWindow(QtWidgets.QDialog):
 class InterScorerDialog(QtWidgets.QDialog):
     def __init__(self, res, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("判读者一致性 / 自动 vs 人工")
+        self.setWindowTitle(tr("Inter-Scorer Agreement / κ…"))
         self.resize(640, 520)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(QtWidgets.QLabel(f"比较帧数 {res['epochs']}　一致率 {res['agreement_pct']:.1f}%　Cohen κ = {res['kappa']:.3f}"))
@@ -346,7 +347,7 @@ def load_custom_events():
 class CustomEventDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("自定义事件类型")
+        self.setWindowTitle(tr("Custom Event Types…"))
         f = QtWidgets.QFormLayout(self)
         self.key = QtWidgets.QLineEdit()
         self.name = QtWidgets.QLineEdit()
@@ -403,7 +404,7 @@ class DatabaseDialog(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("检查记录库")
+        self.setWindowTitle(tr("Study Database…"))
         self.resize(900, 500)
         lay = QtWidgets.QVBoxLayout(self)
         h = QtWidgets.QHBoxLayout()
