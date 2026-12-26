@@ -1,6 +1,10 @@
 """对话框：通道映射、分析设置；后台分析线程。"""
 from __future__ import annotations
 
+import datetime as dt
+import os
+import shutil
+
 from PySide6 import QtCore, QtWidgets
 
 from ..channels import ROLE_CN, ROLES, role_name
@@ -437,6 +441,163 @@ class DeviceImportDialog(QtWidgets.QDialog):
 
     def selected_device(self):
         return self.combo.currentData()
+
+
+class SleepScreenDeviceDialog(QtWidgets.QDialog):
+    """SleepScreen V1 USB 设备管理弹窗：查看状态/电池/RTC/故障、手动校时及直接打开/复制 .ssr 文件。"""
+
+    def __init__(self, snapshot, on_open_path, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("SleepScreen V1 Device"))
+        self.resize(620, 420)
+        self._snapshot = snapshot
+        self._on_open_path = on_open_path
+
+        lay = QtWidgets.QVBoxLayout(self)
+        self.info_label = QtWidgets.QLabel()
+        self.info_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.info_label.setStyleSheet("padding:6px;background:#f5f7fa;border:1px solid #d9dee7;border-radius:4px;")
+        lay.addWidget(self.info_label)
+
+        self.table = QtWidgets.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels([tr("File Name"), tr("Duration"), tr("Size"), tr("Modified")])
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.cellDoubleClicked.connect(lambda _r, _c: self._open_selected())
+        lay.addWidget(self.table, 1)
+
+        btns = QtWidgets.QHBoxLayout()
+        self.btn_sync = QtWidgets.QPushButton(tr("Sync Time Now"))
+        self.btn_sync.clicked.connect(self._sync_time)
+        self.btn_refresh = QtWidgets.QPushButton(tr("Refresh"))
+        self.btn_refresh.clicked.connect(self._refresh)
+        self.btn_copy = QtWidgets.QPushButton(tr("Copy & Open Locally…"))
+        self.btn_copy.clicked.connect(self._copy_and_open)
+        self.btn_open = QtWidgets.QPushButton(tr("Open Selected"))
+        self.btn_open.setDefault(True)
+        self.btn_open.clicked.connect(self._open_selected)
+        btn_close = QtWidgets.QPushButton(tr("Close"))
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(self.btn_sync)
+        btns.addWidget(self.btn_refresh)
+        btns.addStretch(1)
+        btns.addWidget(self.btn_copy)
+        btns.addWidget(self.btn_open)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+
+        self._render()
+
+    def _render(self):
+        s = self._snapshot
+        if s is None:
+            self.info_label.setText(tr("No SleepScreen V1 device detected. Connect USB-C after powering on."))
+            self.btn_sync.setEnabled(False)
+            self.btn_copy.setEnabled(False)
+            self.btn_open.setEnabled(False)
+            self.table.setRowCount(0)
+            return
+
+        self.btn_sync.setEnabled(True)
+        t_txt = dt.datetime.fromtimestamp(s.unix_time).strftime("%Y-%m-%d %H:%M:%S") if s.unix_time else "—"
+        rtc_txt = f"{t_txt} ({tr('Synced') if s.rtc_valid else tr('Unsynced')})"
+        fw_txt = f"{(s.fw_version >> 16) & 0xFF}.{(s.fw_version >> 8) & 0xFF}.{s.fw_version & 0xFF}"
+        mount_txt = s.mount_dir or tr("Not mounted")
+        fault_txt = f"0x{s.fault_code:04X}" + (f" (info=0x{s.fault_info:08X})" if s.fault_code else "")
+        self.info_label.setText(
+            f"<b>SN:</b> {s.sn} &nbsp;|&nbsp; <b>FW:</b> v{fw_txt} &nbsp;|&nbsp; <b>State:</b> {s.state_name}<br>"
+            f"<b>{tr('Battery')}:</b> {s.bat_pct}% ({s.bat_mv} mV) &nbsp;|&nbsp; "
+            f"<b>SD Free:</b> {s.sd_free_mb} MB &nbsp;|&nbsp; <b>Fault:</b> {fault_txt} &nbsp;|&nbsp; "
+            f"<b>Boots:</b> {s.boot_count}<br>"
+            f"<b>RTC:</b> {rtc_txt}<br>"
+            f"<b>USB Drive:</b> {mount_txt} &nbsp;|&nbsp; <b>Port:</b> {s.port}"
+        )
+
+        from ..io.ssr import quick_ssr_summary
+        from ..utils import fmt_hms
+
+        self.table.setRowCount(len(s.ssr_files))
+        for i, (full, name, sz, mtime) in enumerate(s.ssr_files):
+            summary = quick_ssr_summary(full)
+            dur_s = summary.get("duration_s")
+            if dur_s is None:
+                dur_txt = "—"
+            elif dur_s < 10.0:
+                dur_txt = f"{dur_s:.1f}s"
+            else:
+                dur_txt = fmt_hms(dur_s)
+            sz_txt = f"{sz / (1024 * 1024):.2f} MB" if sz >= 1024 * 1024 else f"{sz / 1024:.1f} KB"
+            if summary.get("time_valid") and summary.get("start_unix"):
+                mt_txt = dt.datetime.fromtimestamp(summary["start_unix"]).strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                mt_txt = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            it_name = QtWidgets.QTableWidgetItem(name)
+            it_name.setData(QtCore.Qt.UserRole, full)
+            self.table.setItem(i, 0, it_name)
+            self.table.setItem(i, 1, QtWidgets.QTableWidgetItem(dur_txt))
+            self.table.setItem(i, 2, QtWidgets.QTableWidgetItem(sz_txt))
+            self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(mt_txt))
+        self.table.resizeColumnsToContents()
+        has_files = len(s.ssr_files) > 0
+        if has_files:
+            self.table.selectRow(0)
+        self.btn_copy.setEnabled(has_files)
+        self.btn_open.setEnabled(has_files)
+
+    def _selected_path(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        it = self.table.item(row, 0)
+        return it.data(QtCore.Qt.UserRole) if it else None
+
+    def _sync_time(self):
+        if self._snapshot is None:
+            return
+        from ..io.sleepscreen_usb import sync_device_time
+        ok, unix_t = sync_device_time(self._snapshot.port)
+        if ok:
+            self._snapshot.rtc_valid = True
+            self._snapshot.unix_time = unix_t
+            self._render()
+            QtWidgets.QMessageBox.information(self, tr("Sync Time Now"), tr("RTC time synchronized."))
+        else:
+            QtWidgets.QMessageBox.warning(self, tr("Sync Time Now"), tr("Failed to synchronize RTC time."))
+
+    def _refresh(self):
+        from ..io.sleepscreen_usb import probe_and_sync_device
+        hint = self._snapshot.port if self._snapshot else None
+        self._snapshot = probe_and_sync_device(auto_sync=False, port_hint=hint)
+        self._render()
+
+    def _open_selected(self):
+        p = self._selected_path()
+        if not p:
+            return
+        self.accept()
+        self._on_open_path(p)
+
+    def _copy_and_open(self):
+        p = self._selected_path()
+        if not p:
+            return
+        dst_dir = QtWidgets.QFileDialog.getExistingDirectory(self, tr("Choose local folder to save .ssr"), "")
+        if not dst_dir:
+            return
+        dst = os.path.join(dst_dir, os.path.basename(p))
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            shutil.copy2(p, dst)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Copy Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.accept()
+        self._on_open_path(dst)
 
 
 class Worker(QtCore.QThread):

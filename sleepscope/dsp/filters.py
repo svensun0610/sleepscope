@@ -9,17 +9,27 @@ def bandpass(x, fs, lo, hi, order=4):
     x = np.asarray(x, float)
     nyq = fs / 2.0
     hi = min(hi, nyq * 0.95)
-    if len(x) < 30:
+    if len(x) < 30 or lo >= hi or lo >= nyq * 0.95:
         return x.copy()
     if lo <= 0 and hi >= nyq * 0.95:
         return x.copy()
+    finite = np.isfinite(x)
+    if not finite.any():
+        return x.copy()
+    if finite.all():
+        work = x
+    else:
+        work = np.where(finite, x, float(np.nanmedian(x)))
     if lo <= 0:
         sos = ss.butter(order, hi / nyq, "low", output="sos")
     elif hi >= nyq * 0.95:
         sos = ss.butter(order, lo / nyq, "high", output="sos")
     else:
         sos = ss.butter(order, [lo / nyq, hi / nyq], "band", output="sos")
-    return ss.sosfiltfilt(sos, x)
+    y = ss.sosfiltfilt(sos, work)
+    if not finite.all():
+        y[~finite] = np.nan
+    return y
 
 
 def highpass(x, fs, fc, order=4):

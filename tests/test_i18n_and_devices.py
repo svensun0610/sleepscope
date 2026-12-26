@@ -26,12 +26,13 @@ def test_tr_formats_placeholders():
               n=3, m=7) == "Opened Nox recording: 3 channels, 7 Nox-scored events (set as reference scoring)"
 
 
-def test_device_registry_has_all_five_vendors():
-    assert set(DEVICE_IMPORTERS) == {"nox", "compumedics", "philips", "somnomedics", "embla"}
+def test_device_registry_has_all_vendors():
+    assert set(DEVICE_IMPORTERS) == {"sleepscreen", "nox", "compumedics", "philips", "somnomedics", "embla"}
 
 
-def test_only_nox_is_implemented():
+def test_sleepscreen_and_nox_are_implemented():
+    assert is_implemented("sleepscreen") is True
     assert is_implemented("nox") is True
     for vendor in ("compumedics", "philips", "somnomedics", "embla"):
         assert is_implemented(vendor) is False
-    assert list(implemented_devices()) == ["nox"]
+    assert list(implemented_devices()) == ["sleepscreen", "nox"]

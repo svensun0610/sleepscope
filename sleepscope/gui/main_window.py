@@ -94,6 +94,22 @@ def _compact_table(t):
     t.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
 
 
+class _DeviceProbeThread(QtCore.QThread):
+    probed = QtCore.Signal(object)
+
+    def __init__(self, port_hint=None, parent=None):
+        super().__init__(parent)
+        self._port_hint = port_hint
+
+    def run(self):
+        try:
+            from ..io.sleepscreen_usb import probe_and_sync_device
+            snap = probe_and_sync_device(auto_sync=True, port_hint=self._port_hint)
+        except Exception:
+            snap = None
+        self.probed.emit(snap)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -188,6 +204,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cursor_label = QtWidgets.QLabel()
         self.status.insertPermanentWidget(0, self.cursor_label)
 
+        # SleepScreen V1 USB 设备后台自动探测与校时
+        self._dev_snapshot = None
+        self._dev_probe_busy = False
+        self._dev_worker = None
+        self.dev_btn = QtWidgets.QToolButton()
+        self.dev_btn.setAutoRaise(True)
+        self.dev_btn.setStyleSheet("QToolButton{color:#0a7d32;font-weight:600;padding:0 6px;}"
+                                   "QToolButton:hover{background:#e6f4ea;border-radius:3px;}")
+        self.dev_btn.clicked.connect(self.open_sleepscreen_device)
+        self.dev_btn.hide()
+        self.status.addPermanentWidget(self.dev_btn)
+        self._dev_timer = QtCore.QTimer(self)
+        self._dev_timer.setInterval(4000)
+        self._dev_timer.timeout.connect(self._poll_sleepscreen_device)
+        self._dev_timer.start()
+        QtCore.QTimer.singleShot(800, self._poll_sleepscreen_device)
+
     # ------------------------------------------------------------ UI
     def _build_toolbar(self):
         tb = self.addToolBar(tr("Main Toolbar"))
@@ -265,6 +298,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f = mb.addMenu(tr("File"))
         f.addAction(tr("Open EDF…"), self.open_file, QtGui.QKeySequence.Open)
         f.addAction(tr("Open External Device Data…"), self.open_external_device)
+        f.addAction(tr("SleepScreen V1 Device…"), self.open_sleepscreen_device)
         f.addAction(tr("Open Demo Data"), self.open_demo)
         f.addSeparator()
         f.addAction(tr("Save Scoring…"), self.save_scoring, QtGui.QKeySequence.Save)
@@ -347,8 +381,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ 文件
     def open_file(self):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "打开记录", "", "EDF 文件 (*.edf *.EDF);;所有文件 (*)")
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "打开记录", "",
+            "Sleep 记录 (*.ssr *.SSR *.edf *.EDF);;SleepScreen (*.ssr *.SSR);;EDF 文件 (*.edf *.EDF);;所有文件 (*)")
         if not p:
+            return
+        from ..io.ssr import is_ssr_file
+        if p.lower().endswith(".ssr") or is_ssr_file(p):
+            self._open_ssr(p)
             return
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -368,15 +408,99 @@ class MainWindow(QtWidgets.QMainWindow):
                     pass
         self.load_recording(rec)
 
+    def _open_ssr(self, path):
+        from ..io.ssr import read_ssr
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            rec = read_ssr(path)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Read Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+        if rec.annotations:
+            self.result.events = list(rec.annotations)
+            self.wave.set_result(self.result)
+            self.overview.set_data(rec, self.result)
+            self._refresh_all()
+        meta = getattr(rec, "ssr_meta", {}) or {}
+        present = meta.get("present_channels", [])
+        notes = [f"{len(present)}/{len(rec.signals)} 通道有信号", fmt_hms(rec.duration)]
+        if not meta.get("time_valid", True):
+            notes.append(tr("RTC unsynced"))
+        if not meta.get("has_footer", True):
+            notes.append(tr("recovered without footer"))
+        if meta.get("corrupt_blocks", 0):
+            notes.append(tr("{n} bad blocks skipped", n=meta["corrupt_blocks"]))
+        if len(present) == 0:
+            notes.append(tr("recording too short, no sensor data yet"))
+            if rec.duration < 1.5:
+                QtWidgets.QMessageBox.information(
+                    self, "SleepScreen .ssr",
+                    tr("This recording is only {d:.1f}s long and sensors had not produced waveforms yet. Please select a longer recording.",
+                       d=rec.duration))
+        self.status.showMessage("SleepScreen .ssr: " + " · ".join(notes), 12000)
+
+    def _poll_sleepscreen_device(self):
+        if self._dev_probe_busy:
+            return
+        self._dev_probe_busy = True
+        hint = self._dev_snapshot.port if self._dev_snapshot else None
+        worker = _DeviceProbeThread(port_hint=hint, parent=self)
+        worker.probed.connect(self._on_sleepscreen_probed)
+        worker.finished.connect(lambda: setattr(self, "_dev_probe_busy", False))
+        self._dev_worker = worker
+        worker.start()
+
+    def _on_sleepscreen_probed(self, snap):
+        prev = self._dev_snapshot
+        self._dev_snapshot = snap
+        if snap is None:
+            self.dev_btn.hide()
+            return
+        rtc_tag = "RTC OK" if snap.rtc_valid else "RTC!"
+        n_ssr = len(snap.ssr_files)
+        self.dev_btn.setText(f"● SleepScreen | {snap.bat_pct}% ({snap.bat_mv / 1000.0:.2f}V) | {rtc_tag} | {n_ssr} .ssr")
+        self.dev_btn.setToolTip(f"SN: {snap.sn} | {snap.port} | {snap.mount_dir or tr('Not mounted')}")
+        self.dev_btn.show()
+
+        if prev is None or prev.sn != snap.sn:
+            parts = [f"SleepScreen V1 ({snap.bat_pct}%, {snap.bat_mv}mV)"]
+            if snap.synced_just_now:
+                parts.append(tr("RTC auto-synced"))
+            if n_ssr:
+                parts.append(tr("{n} .ssr files found", n=n_ssr))
+            if snap.fault_code:
+                parts.append(f"FAULT=0x{snap.fault_code:04X}")
+            self.status.showMessage(" · ".join(parts), 10000)
+
+    def open_sleepscreen_device(self):
+        from .dialogs import SleepScreenDeviceDialog
+        dlg = SleepScreenDeviceDialog(self._dev_snapshot, self._open_ssr, self)
+        dlg.exec()
+        if dlg._snapshot is not None:
+            self._on_sleepscreen_probed(dlg._snapshot)
+
     def open_external_device(self):
-        """打开外部设备数据：先选厂商，再选路径。目前仅 Nox 已实现，其余厂商为占位（见 io/devices.py）。"""
+        """打开外部设备数据：先选厂商，再选路径。目前支持 SleepScreen V1 与 Nox，其余厂商为占位。"""
         from ..io.devices import DEVICE_IMPORTERS
         from .dialogs import DeviceImportDialog
         dlg = DeviceImportDialog(self)
         if not dlg.exec():
             return
         device_id = dlg.selected_device()
-        if device_id == "nox":
+        if device_id == "sleepscreen":
+            start_dir = ""
+            if self._dev_snapshot and self._dev_snapshot.mount_dir:
+                rec_dir = os.path.join(self._dev_snapshot.mount_dir, "REC")
+                if os.path.isdir(rec_dir):
+                    start_dir = rec_dir
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, tr("Select SleepScreen .ssr file"), start_dir, "SleepScreen (*.ssr *.SSR);;所有文件 (*)")
+            if p:
+                self._open_ssr(p)
+        elif device_id == "nox":
             self._open_nox()
         else:
             label = DEVICE_IMPORTERS[device_id]["label"]
@@ -962,4 +1086,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.dirty and QtWidgets.QMessageBox.question(self, tr("Exit"), tr("Scoring not saved yet. Exit anyway?")) != QtWidgets.QMessageBox.Yes:
             ev.ignore()
             return
+        self._dev_timer.stop()
+        if self._dev_worker is not None and self._dev_worker.isRunning():
+            self._dev_worker.wait(800)
         ev.accept()

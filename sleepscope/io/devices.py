@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from . import nox
+from . import nox, ssr
 
 
 def _nox_detect(path):
@@ -21,7 +21,21 @@ def _nox_read(path):
     return nox.read_nox(path)
 
 
+def _ssr_detect(path):
+    return ssr.is_ssr_file(path)
+
+
+def _ssr_read(path):
+    return ssr.read_ssr(path)
+
+
 DEVICE_IMPORTERS = {
+    "sleepscreen": {
+        "label": "SleepScreen V1 (.ssr)",
+        "detect": _ssr_detect,
+        "read": _ssr_read,
+        "picks_folder": False,
+    },
     "nox": {
         "label": "Nox (T3 / A1)",
         "detect": _nox_detect,

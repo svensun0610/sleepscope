@@ -22,6 +22,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..dsp.filters import display_filter, display_filter_custom
+from ..i18n import tr
 from ..model import EVENT_CN, EVENT_ROLE, Event, event_abbr, event_color
 from ..utils import fmt_hms
 
@@ -319,9 +320,15 @@ class WaveformView(QtWidgets.QWidget):
         位置跟随当前窗口左边界（self.t0），所以每次 refresh() 都会重新调用一次。"""
         from ._font import cjk_font
         fsz = getattr(self, "_fsz", "8pt")
+        has_sig = (
+            self.rec is not None
+            and p._name in self.rec.signals
+            and bool(np.any(np.isfinite(self.rec.signals[p._name].data)))
+        )
+        badge = "" if has_sig else f' <span style="color:#8a94a6;font-weight:400;">{tr("[No Signal]")}</span>'
         p._title.setHtml(f'<span style="font-family:{cjk_font()};font-size:{fsz};font-weight:600;'
-                         f'color:#1f3b73;background-color:rgba(255,255,255,170);">&nbsp;{self._label(p._name)}&nbsp;</span>')
-        p._title.setAnchor((0, 1))
+                         f'color:#1f3b73;background-color:rgba(255,255,255,170);">&nbsp;{self._label(p._name)}{badge}&nbsp;</span>')
+        p._title.setAnchor((0, 0))
         p._title.setZValue(50)
         p._title.setPos(self.t0, p.slot_hi)
 
@@ -797,7 +804,16 @@ class WaveformView(QtWidgets.QWidget):
         s = self.rec.signals[p._name]
         y = self._filtered(p._name, p._role)
         i = int(x * s.fs)
-        val = f"{y[i]:.2f} {s.unit}" if 0 <= i < len(y) else ""
+        if 0 <= i < len(y):
+            if np.isfinite(y[i]):
+                val = f"{y[i]:.2f} {s.unit}"
+            elif p._role in ("spo2", "pulse", "pleth"):
+                unit_part = f" {s.unit}" if s.unit else ""
+                val = f"0{unit_part} ({tr('No Signal')})"
+            else:
+                val = tr("No Signal")
+        else:
+            val = ""
         st = self.rec.start_time
         clock = fmt_hms(((st.hour * 3600 + st.minute * 60 + st.second) if st else 0) + x)
         self.cursorMoved.emit(f"{clock}  (+{fmt_hms(x)})  帧 {int(x // 30) + 1}  {p._name}: {val}")
@@ -1032,15 +1048,36 @@ class WaveformView(QtWidgets.QWidget):
             y = self._filtered(p._name, p._role)
             i0, i1 = max(0, int(t0 * s.fs)), min(len(y), int(t1 * s.fs) + 1)
             seg = y[i0:i1]
+            is_oxi_role = p._role in ("spo2", "pulse", "pleth")
+            zero_y = p.slot_lo + 0.08 * (p.slot_hi - p.slot_lo)
+            mid_y = (p.slot_lo + p.slot_hi) * 0.5
+            t = np.arange(i0, i1) / s.fs
+
+            if not np.any(np.isfinite(y)):
+                p._curve.setPen(pg.mkPen((110, 125, 145), width=1.2))
+                base_y = zero_y if is_oxi_role else mid_y
+                if p._role == "spo2":
+                    p._cur_lo, p._cur_hi = 80.0, 102.5
+                elif p._role == "pulse":
+                    p._cur_lo, p._cur_hi = 40.0, 120.0
+                elif p._role == "position":
+                    p._cur_lo, p._cur_hi = -0.5, 4.5
+                else:
+                    p._cur_lo, p._cur_hi = 0.0, 1.0
+                p._curve.setData([t0, t1], [base_y, base_y])
+                if p._role in ("spo2", "pulse"):
+                    self._value_labels(p, t, seg, t0, t1)
+                continue
+
+            p._curve.setPen(pg.mkPen((20, 40, 90), width=1))
             if p._role == "position":
                 if p._name not in self._pos_angle:
                     self._pos_angle[p._name] = bool(np.nanmax(np.abs(y)) > 5) if len(y) else False
                 seg = pos_codes(seg, self._pos_angle[p._name])
             if p._name in self.inverted:
                 seg = -seg
-            t = np.arange(i0, i1) / s.fs
             tt, yy = _decimate_minmax(t, seg, n_out)
-            if len(seg):
+            if len(seg) and np.any(np.isfinite(seg)):
                 if p._role in ("spo2",):
                     lo, hi = min(80, np.nanmin(seg) - 1), 102.5
                 elif p._role in ("position",):
@@ -1053,12 +1090,25 @@ class WaveformView(QtWidgets.QWidget):
                     r /= self.gains.get(p._name, 1.0)
                     lo, hi = c - r, c + r
             else:
-                lo, hi = 0.0, 1.0
+                if p._role == "spo2":
+                    lo, hi = 80.0, 102.5
+                elif p._role == "pulse":
+                    lo, hi = 40.0, 120.0
+                elif p._role == "position":
+                    lo, hi = -0.5, 4.5
+                else:
+                    lo, hi = 0.0, 1.0
             p._cur_lo, p._cur_hi = lo, hi
             # 核心：把物理值线性映射进这个通道在共享画布里的格子——增益越大，
             # 同样的物理幅度在画布坐标里的跨度就越大，天然可以画出格子、
             # 穿过任意多层邻居通道，不需要任何"借用邻居viewbox"的补丁逻辑。
             canvas_yy = p.slot_lo + (yy - lo) / ((hi - lo) + 1e-12) * (p.slot_hi - p.slot_lo)
+            if is_oxi_role:
+                if len(canvas_yy):
+                    canvas_yy = np.where(np.isfinite(yy), canvas_yy, zero_y)
+                else:
+                    tt = np.array([t0, t1], dtype=float)
+                    canvas_yy = np.array([zero_y, zero_y], dtype=float)
             p._curve.setData(tt, canvas_yy)
             if p._role in ("spo2", "pulse"):
                 self._value_labels(p, t, seg, t0, t1)
@@ -1150,7 +1200,7 @@ class WaveformView(QtWidgets.QWidget):
                     self._items.append(lab)
 
     def _value_labels(self, p, t, seg, t0, t1):
-        """血氧/脉率曲线上按间隔标数值（取该段平均），个数随时间刻度和屏幕宽度自适应。"""
+        """血氧/脉率曲线上按间隔标数值（取该段平均）；脱落/无值区段在底部零线标浅灰 0。"""
         if not len(seg):
             return
         step = nice_interval(t1 - t0, max(100, p.vb.width()))
@@ -1158,15 +1208,24 @@ class WaveformView(QtWidgets.QWidget):
         font = QtGui.QFont("Arial", 7, QtGui.QFont.Bold)
         col = (20, 60, 150) if p._role == "spo2" else (170, 40, 90)
         lo, hi = p._cur_lo, p._cur_hi
+        zero_y = p.slot_lo + 0.08 * (p.slot_hi - p.slot_lo)
         for k in range(k0, int(np.ceil(t1 / step)) + 1):
             a, b = k * step, (k + 1) * step
             m = (t >= a) & (t < b)
             if not m.any():
                 continue
-            v = np.nanmean(seg[m])
+            x = min(max((a + b) / 2, t0 + step * 0.3), t1 - step * 0.3)
+            vals = seg[m]
+            if not np.any(np.isfinite(vals)):
+                lab = pg.TextItem("0", color=(140, 150, 165), anchor=(0.5, 1.0))
+                lab.setFont(font)
+                lab.setPos(x, zero_y)
+                self.shared_plot.addItem(lab)
+                self._items.append(lab)
+                continue
+            v = np.nanmean(vals)
             if not np.isfinite(v):
                 continue
-            x = min(max((a + b) / 2, t0 + step * 0.3), t1 - step * 0.3)
             lab = pg.TextItem(f"{v:.0f}", color=col, anchor=(0.5, 1.05))
             lab.setFont(font)
             lab.setPos(x, self._to_canvas(v, lo, hi, p))

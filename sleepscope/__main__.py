@@ -70,6 +70,8 @@ def main():
         if a.lower().endswith(".edf"):
             from .io.edf import read_edf
             w.load_recording(read_edf(a))
+        elif a.lower().endswith(".ssr"):
+            w._open_ssr(a)
     code = app.exec()
     if log_f is not None:
         log_f.write(f"===== 正常退出 {datetime.datetime.now().isoformat()}，退出码={code} =====\n")
