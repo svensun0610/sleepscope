@@ -414,12 +414,15 @@ class MainWindow(QtWidgets.QMainWindow):
         start_dir = dl_dir if os.path.isdir(dl_dir) else ""
         p, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "打开记录", start_dir,
-            "Sleep 记录 (*.ssr *.SSR *.edf *.EDF);;SleepScreen (*.ssr *.SSR);;EDF 文件 (*.edf *.EDF);;所有文件 (*)")
+            "Sleep 记录 (*.ssr *.SSR *.edf *.EDF *.rml *.RML);;SleepScreen (*.ssr *.SSR);;EDF 文件 (*.edf *.EDF);;Philips RML (*.rml *.RML);;所有文件 (*)")
         if not p:
             return
         from ..io.ssr import is_ssr_file
         if p.lower().endswith(".ssr") or is_ssr_file(p):
             self._open_ssr(p)
+            return
+        if p.lower().endswith(".rml"):
+            self._open_philips(p)
             return
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -548,6 +551,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._open_ssr(p)
         elif device_id == "nox":
             self._open_nox()
+        elif device_id == "philips":
+            self._open_philips()
+        elif device_id == "compumedics":
+            self._open_compumedics()
         else:
             label = DEVICE_IMPORTERS[device_id]["label"]
             QtWidgets.QMessageBox.information(self, tr("Open External Device Data…"),
@@ -578,6 +585,71 @@ class MainWindow(QtWidgets.QMainWindow):
         hyp = nox_hypnogram(rec, rec.n_epochs)
         self.reference = AnalysisResult(hyp, None, list(rec.annotations), {}, {}, {}, False)
         self.status.showMessage(tr("Opened Nox recording: {n} channels, {m} Nox-scored events (set as reference scoring)",
+                                   n=len(rec.signals), m=len(rec.annotations)), 12000)
+
+    def _open_philips(self, path=None):
+        if path is None:
+            path = QtWidgets.QFileDialog.getExistingDirectory(
+                self, tr("Select Philips study folder (containing .rml and .edf files)"), "")
+            if not path:
+                return
+        from ..io.philips import is_philips_dir, philips_hypnogram, read_philips
+        if not is_philips_dir(path):
+            QtWidgets.QMessageBox.warning(
+                self, "Philips Respironics", tr("No Philips .rml and .edf files found in that folder"))
+            return
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            rec = read_philips(path)
+            for s in rec.signals.values():
+                ok = np.isfinite(s.data)
+                if not ok.all():
+                    s.data = np.where(ok, s.data, np.nanmedian(s.data) if ok.any() else 0.0)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Read Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+        pat = getattr(rec, "philips_patient", None) or {}
+        if pat:
+            self.patient = dict(pat)
+            self.result.metrics["patient"] = dict(self.patient)
+            tag = " ".join(x for x in (str(pat.get("id", "")).strip(), str(pat.get("name", "")).strip()) if x)
+            if tag:
+                self.setWindowTitle(f"SleepScope {__version__} — {os.path.basename(rec.path)} [{tag}]")
+        hyp = philips_hypnogram(rec, rec.n_epochs)
+        self.reference = AnalysisResult(hyp, None, list(rec.annotations), {}, {}, {}, False)
+        self.status.showMessage(tr("Opened Philips recording: {n} channels, {m} scored events (set as reference scoring)",
+                                   n=len(rec.signals), m=len(rec.annotations)), 12000)
+
+    def _open_compumedics(self, path=None):
+        if path is None:
+            path = QtWidgets.QFileDialog.getExistingDirectory(
+                self, tr("Select Compumedics study folder (containing .edf and ProFusion .xml files)"), "")
+            if not path:
+                return
+        from ..io.compumedics import compumedics_hypnogram, is_compumedics_dir, read_compumedics
+        if not is_compumedics_dir(path):
+            QtWidgets.QMessageBox.warning(
+                self, "Compumedics", tr("No Compumedics .edf and ProFusion .xml files found in that folder"))
+            return
+        try:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            rec = read_compumedics(path)
+            for s in rec.signals.values():
+                ok = np.isfinite(s.data)
+                if not ok.all():
+                    s.data = np.where(ok, s.data, np.nanmedian(s.data) if ok.any() else 0.0)
+        except Exception as ex:
+            QtWidgets.QMessageBox.critical(self, tr("Read Failed"), str(ex))
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.load_recording(rec)
+        hyp = compumedics_hypnogram(rec, rec.n_epochs)
+        self.reference = AnalysisResult(hyp, None, list(rec.annotations), {}, {}, {}, False)
+        self.status.showMessage(tr("Opened Compumedics recording: {n} channels, {m} scored events (set as reference scoring)",
                                    n=len(rec.signals), m=len(rec.annotations)), 12000)
 
     def _markers(self):
@@ -915,6 +987,14 @@ class MainWindow(QtWidgets.QMainWindow):
         from ..io.ssr import is_ssr_file
         if p.lower().endswith(".ssr") or is_ssr_file(p):
             self._open_ssr(p)
+            return
+        from ..io.philips import is_philips_dir
+        if is_philips_dir(p):
+            self._open_philips(p)
+            return
+        from ..io.compumedics import is_compumedics_dir
+        if is_compumedics_dir(p):
+            self._open_compumedics(p)
             return
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)

@@ -105,6 +105,18 @@ TRANSLATIONS = {
         "Read Failed": "读取失败",
         "Opened Nox recording: {n} channels, {m} Nox-scored events (set as reference scoring)":
             "已打开 Nox 记录：{n} 通道，{m} 个 Nox 判读事件（已设为对比判读）",
+        "Select Philips study folder (containing .rml and .edf files)":
+            "选择 Philips 记录文件夹（含 .rml 和 .edf 文件）",
+        "No Philips .rml and .edf files found in that folder":
+            "该文件夹中没有找到有效的 Philips .rml 和 .edf 文件",
+        "Opened Philips recording: {n} channels, {m} scored events (set as reference scoring)":
+            "已打开 Philips 记录：{n} 通道，{m} 个判读事件（已设为对比判读）",
+        "Select Compumedics study folder (containing .edf and ProFusion .xml files)":
+            "选择 Compumedics 记录文件夹（含 .edf 和 ProFusion .xml 文件）",
+        "No Compumedics .edf and ProFusion .xml files found in that folder":
+            "该文件夹中没有找到可配对的 Compumedics .edf 和 ProFusion .xml 文件",
+        "Opened Compumedics recording: {n} channels, {m} scored events (set as reference scoring)":
+            "已打开 Compumedics 记录：{n} 通道，{m} 个判读事件（已设为对比判读）",
         "New event default type: {t}": "拖拽新增默认类型：{t}",
         "Channels Fit": "通道自适应", "Channels Default": "通道默认",
         "Channel +": "通道 +", "Channel −": "通道 −",

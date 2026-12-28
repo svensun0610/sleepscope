@@ -46,9 +46,9 @@ def test_device_registry_has_all_vendors():
     assert set(DEVICE_IMPORTERS) == {"sleepscreen", "nox", "compumedics", "philips", "somnomedics", "embla"}
 
 
-def test_sleepscreen_and_nox_are_implemented():
-    assert is_implemented("sleepscreen") is True
-    assert is_implemented("nox") is True
-    for vendor in ("compumedics", "philips", "somnomedics", "embla"):
+def test_implemented_external_devices():
+    for vendor in ("sleepscreen", "nox", "compumedics", "philips"):
+        assert is_implemented(vendor) is True
+    for vendor in ("somnomedics", "embla"):
         assert is_implemented(vendor) is False
-    assert list(implemented_devices()) == ["sleepscreen", "nox"]
+    assert list(implemented_devices()) == ["sleepscreen", "nox", "compumedics", "philips"]

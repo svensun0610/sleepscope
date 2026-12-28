@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from . import nox, ssr
+from . import compumedics, nox, philips, ssr
 
 
 def _nox_detect(path):
@@ -29,6 +29,22 @@ def _ssr_read(path):
     return ssr.read_ssr(path)
 
 
+def _compumedics_detect(path):
+    return compumedics.is_compumedics_dir(path)
+
+
+def _compumedics_read(path):
+    return compumedics.read_compumedics(path)
+
+
+def _philips_detect(path):
+    return philips.is_philips_dir(path)
+
+
+def _philips_read(path):
+    return philips.read_philips(path)
+
+
 DEVICE_IMPORTERS = {
     "sleepscreen": {
         "label": "SleepScreen V1 (.ssr)",
@@ -43,15 +59,15 @@ DEVICE_IMPORTERS = {
         "picks_folder": True,
     },
     "compumedics": {
-        "label": "Compumedics",
-        "detect": None,
-        "read": None,
+        "label": "Compumedics (ProFusion EDF + XML)",
+        "detect": _compumedics_detect,
+        "read": _compumedics_read,
         "picks_folder": True,
     },
     "philips": {
-        "label": "Philips Respironics",
-        "detect": None,
-        "read": None,
+        "label": "Philips Respironics (.rml + .edf)",
+        "detect": _philips_detect,
+        "read": _philips_read,
         "picks_folder": True,
     },
     "somnomedics": {
