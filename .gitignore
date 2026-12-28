@@ -23,9 +23,12 @@ dist/
 
 # Data / outputs (not part of the framework; keep the repo code-only)
 data/
+downloads/
 evaluation/
 backup/
 *.pdf
+*.ssr
+*.SSR
 *.sscore.json
 events.csv
 

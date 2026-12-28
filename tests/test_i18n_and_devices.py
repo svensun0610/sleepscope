@@ -16,6 +16,22 @@ def test_set_language_switches_translation():
         set_language("en")  # 不影响其他测试
 
 
+def test_save_and_load_language(tmp_path):
+    from sleepscope.i18n import load_saved_language, save_language
+
+    cfg = str(tmp_path / "settings.json")
+    try:
+        save_language("zh", settings_path=cfg)
+        set_language("en")
+        assert load_saved_language(settings_path=cfg) == "zh"
+        assert get_language() == "zh"
+        save_language("en", settings_path=cfg)
+        set_language("zh")
+        assert load_saved_language(settings_path=cfg) == "en"
+    finally:
+        set_language("en")
+
+
 def test_missing_key_falls_back_to_key_text_not_blank():
     assert tr("Some key nobody translated") == "Some key nobody translated"
 

@@ -166,11 +166,21 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
         step("血氧分析…", 40)
         s1, valid = ox.clean_spo2(S("spo2").data, S("spo2").fs)
         trends["SpO2"] = (np.arange(len(s1)), s1)
-        drop = 3.0 if rule == "3A" else 4.0
-        desats = ox.detect_desaturations(s1, drop=drop)
-        desats = [d for d in desats if smask[min(len(smask) - 1, int(d.start))]]
-        events += desats
-        metrics.update(ox.spo2_stats(s1, valid, smask[: len(s1)]))
+        valid_spo2 = np.asarray(valid, bool) & np.isfinite(s1) & (s1 >= 50.0) & (s1 <= 100.0)
+        if valid_spo2.any():
+            drop = 3.0 if rule == "3A" else 4.0
+            desats = ox.detect_desaturations(s1, drop=drop)
+            desats = [d for d in desats if smask[min(len(smask) - 1, int(d.start))]]
+            events += desats
+            metrics.update(ox.spo2_stats(s1, valid_spo2, smask[: len(s1)]))
+            metrics["spo2_max"] = float(np.nanmax(s1[valid_spo2]))
+        else:
+            metrics.update(
+                spo2_mean=float("nan"), spo2_min=float("nan"), spo2_max=float("nan"),
+                t90_min=float("nan"), t90_pct=float("nan"),
+                t88_min=float("nan"), t85_min=float("nan"), t80_min=float("nan"),
+                hypoxic_burden=float("nan"), odi=float("nan"), odi_n=0,
+            )
 
     # 4. 呼吸
     if S("flow") is not None:
@@ -387,25 +397,72 @@ def _grp(r):
     return ROLE_GROUP.get(r, r)
 
 
+def analysis_periods(events, duration) -> list[tuple[float, float]]:
+    """根据手动开关灯标记计算有效分析区间列表 `[(start, end), ...]`。
+
+    规则：
+    - 无手动标记 → 整段 `[(0.0, duration)]`；自动估计（`info["auto"]=True`）或越界的标记忽略。
+    - 连续同类型标记取更严格的内侧区间：`关1, 关2` → 取 `关2`（后者）；`开1, 开2` → 取 `开1`（前者）。
+    - 交替出现的 `关-开-关-开` 形成多段有效分析区间（中间 `开→关` 区间排除在外）。
+    - 首个有效标记为 `开` 时，默认 `[0.0, 开]` 有效；末尾未配对的 `关` 默认 `[关, duration]` 有效。
+    """
+    dur = float(duration)
+    if dur <= 0.0:
+        return []
+    raw = [
+        (float(e.start), e.type)
+        for e in events
+        if e.type in ("Lights Off", "Lights On")
+        and not e.info.get("auto")
+        and 0.0 <= e.start <= dur
+    ]
+    if not raw:
+        return [(0.0, dur)]
+    raw.sort(key=lambda item: (item[0], 0 if item[1] == "Lights Off" else 1))
+
+    # 折叠连续同类型标记：连续关灯取后者，连续开灯取前者
+    collapsed: list[tuple[float, str]] = []
+    for t, kind in raw:
+        if collapsed and collapsed[-1][1] == kind:
+            if kind == "Lights Off":
+                collapsed[-1] = (t, kind)
+        else:
+            collapsed.append((t, kind))
+
+    periods: list[tuple[float, float]] = []
+    i = 0
+    if collapsed[0][1] == "Lights On":
+        if collapsed[0][0] > 0.0:
+            periods.append((0.0, collapsed[0][0]))
+        i = 1
+    while i < len(collapsed):
+        t_off = collapsed[i][0]
+        if i + 1 < len(collapsed):
+            t_on = collapsed[i + 1][0]
+            if t_on > t_off:
+                periods.append((t_off, t_on))
+            i += 2
+        else:
+            if dur > t_off:
+                periods.append((t_off, dur))
+            i += 1
+    return periods
+
+
 def analysis_period(events, duration):
-    """关灯→开灯 为分析范围；未标记则用整段记录。自动估计的开关灯不限制范围。"""
-    # 超出记录时长的标记视为无效（Nox 重新分析后可能残留错误终点，如 122 h）
-    offs = sorted(e.start for e in events if e.type == "Lights Off" and not e.info.get("auto")
-                  and 0 <= e.start <= duration)
-    ons = sorted(e.start for e in events if e.type == "Lights On" and not e.info.get("auto")
-                 and 0 <= e.start <= duration)
-    t0 = offs[0] if offs else 0.0
-    later = [t for t in ons if t > t0]
-    t1 = later[-1] if later else duration
-    return t0, t1
+    """返回有效分析范围的总体起止 `(first_start, last_end)`（兼容旧调用）。"""
+    periods = analysis_periods(events, duration)
+    if not periods:
+        return 0.0, 0.0
+    return periods[0][0], periods[-1][1]
 
 
 def valid_masks(events, duration):
-    """1 Hz 掩码 (True=参与分析)：全局 = 开关灯范围内且无"全部通道"伪迹；按通道组 = 该通道伪迹。"""
+    """1 Hz 掩码 (True=参与分析)：全局 = 任一开关灯有效区间内且无"全部通道"伪迹；按通道组 = 该通道伪迹。"""
     n = int(np.ceil(duration))
     g = np.zeros(n, bool)
-    t0, t1 = analysis_period(events, duration)
-    g[int(t0):int(np.ceil(t1))] = True
+    for a0, a1 in analysis_periods(events, duration):
+        g[int(a0):int(np.ceil(a1))] = True
     per = {}
     for e in events:
         if e.type != "Artifact":
@@ -464,19 +521,30 @@ def apply_exclusions(rec, result, rule=None):
     if "SpO2" in result.trends_raw:
         v = np.asarray(result.trends_raw["SpO2"][1], float)
         k = min(len(v), n)
-        valid = np.isfinite(v[:k]) & _mask_for("spo2", g, per)[:k]
-        sm = sleep_mask_1hz(hyp_a, dur)[:k] if hyp_a is not None else None
-        try:
-            ox = load_backend().oximetry
-            met.update(ox.spo2_stats(np.nan_to_num(v[:k], nan=95.0), valid, sm))
-        except BackendNotAvailable:
-            pass  # 未安装算法包时跳过血氧统计重算，其余指标仍正常更新
+        valid = np.isfinite(v[:k]) & (v[:k] >= 50.0) & (v[:k] <= 100.0) & _mask_for("spo2", g, per)[:k]
+        if valid.any():
+            sm = sleep_mask_1hz(hyp_a, dur)[:k] if hyp_a is not None else None
+            try:
+                ox = load_backend().oximetry
+                met.update(ox.spo2_stats(np.nan_to_num(v[:k], nan=95.0), valid, sm))
+            except BackendNotAvailable:
+                pass  # 未安装算法包时跳过血氧统计重算，其余指标仍正常更新
+            met["spo2_max"] = float(np.nanmax(v[:k][valid]))
+        else:
+            met.update(
+                spo2_mean=float("nan"), spo2_min=float("nan"), spo2_max=float("nan"),
+                t90_min=float("nan"), t90_pct=float("nan"),
+                t88_min=float("nan"), t85_min=float("nan"), t80_min=float("nan"),
+                hypoxic_burden=float("nan"), odi=float("nan"), odi_n=0,
+            )
     if "心率" in result.trends:
         hr = np.asarray(result.trends["心率"][1], float)
         ok = np.isfinite(hr) & smask[: len(hr)]
         if ok.any():
             met.update(hr_mean=float(np.mean(hr[ok])), hr_min=float(np.min(hr[ok])), hr_max=float(np.max(hr[ok])))
-    t0, t1 = analysis_period(result.events, dur)
+    periods = analysis_periods(result.events, dur)
+    t0, t1 = (periods[0][0], periods[-1][1]) if periods else (0.0, 0.0)
+    met["analysis_periods"] = periods
     met["analysis_start_s"], met["analysis_end_s"] = float(t0), float(t1)
     met["excluded_min"] = float((n - g.sum()) / 60)
     met["artifact_min"] = float(sum(e.duration for e in result.events if e.type == "Artifact") / 60)

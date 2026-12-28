@@ -295,6 +295,122 @@ TRANSLATIONS = {
         "Sync Time Now": "立即校时",
         "Refresh": "刷新",
         "Copy & Open Locally…": "复制并打开本地副本…",
+        "Download & Open": "下载并打开",
+        "Download": "下载",
+        "Download Folder…": "下载目录…",
+        "Reset Download Folder": "恢复默认下载目录",
+        "Download folder: {path}": "下载目录：{path}",
+        "Change…": "更改…",
+        "Default": "默认",
+        "Download folder updated: {path}": "下载目录已更新：{path}",
+        "Download folder reset to default: {path}": "下载目录已恢复默认：{path}",
+        "Download Failed": "下载失败",
+        "Local Status": "本地状态",
+        "Downloaded": "已下载",
+        "Not Downloaded": "未下载",
+        "Patient Information (Medical Record ID required)": "患者信息（病历号必填，作为唯一标识）",
+        "Medical Record ID *": "病历号 *",
+        "Required (unique ID)": "必填（唯一标识）",
+        "Name": "姓名",
+        "Sex": "性别",
+        "Age": "年龄",
+        "Height (cm)": "身高 (cm)",
+        "Weight (kg)": "体重 (kg)",
+        "Diagnosis / Notes": "诊断 / 备注",
+        "More / Scales…": "更多 / 量表…",
+        "Loaded saved patient info from local record": "已从本地记录自动载入患者信息",
+        "Open after download": "下载后自动打开",
+        "Erase SD Data…": "擦除 SD 数据…",
+        "Please enter Medical Record ID (required).": "请填写病历号（必填）。",
+        "Recording Already Downloaded": "数据已下载",
+        "This recording already exists on your computer:\n{path}": "电脑中已存在同一份记录：\n{path}",
+        "Open Local Copy": "直接打开电脑数据",
+        "Re-download (Overwrite)": "重新下载（覆盖）",
+        "Save as New Copy": "另存为新副本",
+        "Cancel": "取消",
+        "File Name Conflict": "文件名冲突",
+        "A different recording with the same name already exists:\n{path}\nHow would you like to save this file?":
+            "本地已存在同名但不同的记录：\n{path}\n请选择保存方式：",
+        "Overwrite Existing": "覆盖现有文件",
+        "Downloading…": "正在下载…",
+        "Downloading {done:.1f} / {total:.1f} MB ({pct}%)": "下载中 {done:.1f} / {total:.1f} MB ({pct}%)",
+        "Cancelling…": "正在取消…",
+        "Saved to:\n{path}": "已保存到：\n{path}",
+        "SD card has {n} recording(s) ({mb:.1f} MB).": "SD 卡内共有 {n} 份记录（共 {mb:.1f} MB）。",
+        "Warning: {n} file(s) have NOT been downloaded locally yet and cannot be recovered!":
+            "警告：其中有 {n} 份文件尚未下载到电脑，擦除后无法恢复！",
+        "Erase Downloaded Only ({n})": "仅擦除已下载（{n} 份）",
+        "Erase All ({n})": "全部擦除（{n} 份）",
+        "Deleted {n} file(s), {e} error(s):\n{detail}": "已删除 {n} 份文件，{e} 个错误：\n{detail}",
+        "Erased {n} recording(s) from SD card.": "已从 SD 卡擦除 {n} 份记录。",
+        "Report Template": "报告模板",
+        "PSG Full Report": "PSG 完整报告",
+        "Respiratory / HSAT Report": "呼吸筛查报告 (HSAT)",
+        "MSLT / MWT Nap Report": "小睡报告 (MSLT / MWT)",
+        "PAP Titration Report": "呼吸机滴定报告 (PAP)",
+        "Auto-save to: {path}": "自动保存至：{path}",
+        "Generate & Open": "生成并打开",
+        "Report saved: {path}": "报告已自动保存：{path}",
+        "No analysis results yet. Run Auto Analyze now and open the report automatically?":
+            "当前尚未分析。是否立即运行自动分析并在完成后自动打开报告？",
+        "Medical Record ID": "病历号",
+        "Sex / Age": "性别 / 年龄",
+        "Template": "模板",
+        "Snore / Heart Rate": "鼾声与心率",
+        "Arousal / Limb Movement / Snore / Heart Rate": "微觉醒、腿动、鼾声与心率",
+        "MSLT / MWT Results": "小睡结果 (MSLT / MWT)",
+        "Summary": "结论摘要",
+        "Sleep Architecture": "睡眠结构",
+        "Respiratory Events": "呼吸事件汇总",
+        "Oxygenation": "血氧饱和度分析",
+        "Signal Quality": "信号质量评估",
+        "Channel": "通道",
+        "Signal Name": "原始信号",
+        "Valid (%)": "有效率 (%)",
+        "Status": "状态",
+        "Good": "良好",
+        "Low": "偏低",
+        "No valid SpO2 signal detected": "未检测到有效血氧信号",
+        "check sensor connection.": "请检查血氧探头连接。",
+        "Apneas + Hypopneas": "呼吸暂停 + 低通气 (A+H)",
+        "All Apneas": "全部呼吸暂停 (AI)",
+        "Event Type": "事件类型",
+        "Supine (/h)": "仰卧 (/h)",
+        "Non-Supine (/h)": "非仰卧 (/h)",
+        "REM (/h)": "REM (/h)",
+        "NREM (/h)": "NREM (/h)",
+        "Mean Dur (s)": "平均时长(s)",
+        "Max Dur (s)": "最长时长(s)",
+        "Duration (min)": "时长 (min)",
+        "Duration (%)": "占比 (%)",
+        "SpO2 Band": "血氧区间",
+        "% Valid Time": "占有效时间 (%)",
+        "Highest SpO2": "最高 SpO2",
+        "Desat Count": "氧减次数",
+        "HR <50 bpm": "心率 <50 bpm",
+        "HR >100 bpm": "心率 >100 bpm",
+        "Physician's Comments & Signature": "判读意见与签名",
+        "Reviewed By": "审核医生",
+        "Report Date": "报告日期",
+        "Height / Weight / BMI": "身高 / 体重 / BMI",
+        "Record Date": "记录日期",
+        "Start – End": "开始 – 结束",
+        "Total Recording Time": "总记录时间 (TRT)",
+        "Analysis Time": "有效分析时间",
+        "Clinical Notes": "临床备注",
+        "Airflow": "呼吸气流",
+        "Thorax RIP": "胸部 RIP",
+        "Abdomen RIP": "腹部 RIP",
+        "Pulse / HR": "脉搏 / 心率",
+        "Snore": "鼾声",
+        "Optimal Pressure": "建议压力",
+        "Mean Sleep Latency": "平均睡眠潜伏期",
+        "All Naps": "全部小睡",
+        "Episodes": "次",
+        "Preceding Study": "前夜睡眠",
+        "Suggested PAP": "推荐滴定压",
+        "For clinical reference only; must be reviewed by a qualified physician.": "本报告仅供临床参考，需经执业医师审核确认。",
+        "Page {p} / {n}": "第 {p} 页 / 共 {n} 页",
         "Open Selected": "打开选中文件",
         "Close": "关闭",
         "Synced": "已校时",
@@ -340,3 +456,44 @@ def get_language() -> str:
 
 def available_languages() -> dict:
     return dict(LANGUAGE_NAMES)
+
+
+def _settings_file(settings_path: str | None = None) -> str:
+    import os
+    return settings_path or os.path.join(os.path.expanduser("~"), ".sleepscope", "settings.json")
+
+
+def save_language(code: str, settings_path: str | None = None) -> None:
+    """将界面语言偏好持久化到 `~/.sleepscope/settings.json`（保留其余配置项）。"""
+    import json
+    import os
+    if code not in TRANSLATIONS:
+        return
+    p = _settings_file(settings_path)
+    data = {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+            if isinstance(raw, dict):
+                data = raw
+    except (OSError, ValueError):
+        data = {}
+    data["language"] = code
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def load_saved_language(settings_path: str | None = None) -> str:
+    """读取并应用已保存的界面语言；不存在或非法时保持当前语言。"""
+    import json
+    p = _settings_file(settings_path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+            code = raw.get("language") if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        code = None
+    if isinstance(code, str) and code in TRANSLATIONS:
+        set_language(code)
+    return get_language()

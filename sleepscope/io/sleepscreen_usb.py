@@ -5,9 +5,13 @@ SleepScreen V1 USB CDC 二进制帧协议：
 """
 from __future__ import annotations
 
+import datetime as dt
 import glob
+import json
 import os
+import re
 import select
+import shutil
 import struct
 import sys
 import time
@@ -344,3 +348,392 @@ def sync_device_time(port: str) -> tuple[bool, int]:
                 os.close(fd)
             except OSError:
                 pass
+
+
+# ------------------------------------------------------------ 本地下载目录管理
+def app_root_dir() -> str:
+    """返回软件根目录（源码运行时为 run.py 所在目录，打包时为可执行文件所在目录）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def default_download_dir() -> str:
+    """默认设备数据下载目录：<software_root>/downloads。"""
+    return os.path.join(app_root_dir(), "downloads")
+
+
+def _fallback_download_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".sleepscope", "downloads")
+
+
+def _settings_path(settings_path: Optional[str] = None) -> str:
+    return settings_path or os.path.join(os.path.expanduser("~"), ".sleepscope", "settings.json")
+
+
+def _load_settings(settings_path: Optional[str] = None) -> dict:
+    p = _settings_path(settings_path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_settings(data: dict, settings_path: Optional[str] = None) -> None:
+    p = _settings_path(settings_path)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def get_download_dir(settings_path: Optional[str] = None) -> str:
+    """返回当前生效的设备数据下载目录；未设置时返回 `<software_root>/downloads`。"""
+    data = _load_settings(settings_path)
+    raw = data.get("download_dir")
+    if isinstance(raw, str) and raw.strip():
+        return os.path.abspath(os.path.expanduser(raw.strip()))
+    return default_download_dir()
+
+
+def set_download_dir(path: Optional[str], settings_path: Optional[str] = None) -> str:
+    """设置自定义下载目录；传 None/空/默认路径时清除覆盖并恢复默认值。"""
+    data = _load_settings(settings_path)
+    default_dir = os.path.abspath(default_download_dir())
+    if path and path.strip():
+        norm = os.path.abspath(os.path.expanduser(path.strip()))
+        if norm == default_dir:
+            data.pop("download_dir", None)
+        else:
+            data["download_dir"] = norm
+    else:
+        data.pop("download_dir", None)
+    _save_settings(data, settings_path)
+    return get_download_dir(settings_path)
+
+
+def ensure_download_dir(dst_dir: Optional[str] = None, settings_path: Optional[str] = None) -> str:
+    """确保下载目录存在并返回实际可用路径；仅默认目录不可写时回退到 `~/.sleepscope/downloads`。"""
+    target = os.path.abspath(os.path.expanduser(dst_dir)) if dst_dir else get_download_dir(settings_path)
+    try:
+        os.makedirs(target, exist_ok=True)
+        return target
+    except OSError:
+        if not dst_dir and target == os.path.abspath(default_download_dir()):
+            fb = _fallback_download_dir()
+            os.makedirs(fb, exist_ok=True)
+            return fb
+        raise
+
+
+def download_ssr_file(src_path: str, dst_dir: Optional[str] = None,
+                      settings_path: Optional[str] = None) -> str:
+    """将设备 `.ssr` 文件安全复制到本地下载目录，返回本地路径。
+
+    同名冲突策略：
+    - 若源与目标为同一文件，直接返回。
+    - 若已存在同名文件且大小相同、mtime 接近（≤2s）或内容一致（≤4MB 时校验），直接覆盖复用，避免重复副本。
+    - 否则自动追加 `_1`, `_2`, ... 后缀，避免静默覆盖历史记录。
+    """
+    target_dir = ensure_download_dir(dst_dir, settings_path=settings_path)
+    name = os.path.basename(src_path)
+    dst = os.path.join(target_dir, name)
+    if os.path.abspath(src_path) == os.path.abspath(dst):
+        return dst
+
+    if os.path.exists(dst):
+        src_st = os.stat(src_path)
+        dst_st = os.stat(dst)
+        same_file = False
+        if src_st.st_size == dst_st.st_size:
+            if abs(src_st.st_mtime - dst_st.st_mtime) <= 2.0:
+                same_file = True
+            elif src_st.st_size <= 4 * 1024 * 1024:
+                with open(src_path, "rb") as fs, open(dst, "rb") as fd:
+                    same_file = fs.read() == fd.read()
+        if not same_file:
+            stem, ext = os.path.splitext(name)
+            idx = 1
+            while True:
+                cand = os.path.join(target_dir, f"{stem}_{idx}{ext}")
+                if not os.path.exists(cand):
+                    dst = cand
+                    break
+                idx += 1
+
+    shutil.copy2(src_path, dst)
+    return dst
+
+
+# ------------------------------------------------------------ 按次归档（方案 B）与安全擦除
+PATIENT_META_FILE = "patient.json"
+_UNSAFE_PATH_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+def _sanitize_folder_part(text: str) -> str:
+    cleaned = _UNSAFE_PATH_RE.sub("_", (text or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    return cleaned
+
+
+def build_study_dir_name(patient_id: str, src_name: str, patient_name: str = "") -> str:
+    """生成方案 B 研究文件夹名：`<病历号>_<姓名>_<文件主名>`（姓名留空时为 `<病历号>_<文件主名>`）。"""
+    pid = _sanitize_folder_part(patient_id)
+    if not pid:
+        raise ValueError("Medical Record ID is required")
+    stem = _sanitize_folder_part(os.path.splitext(os.path.basename(src_name))[0]) or "study"
+    pname = _sanitize_folder_part(patient_name)
+    parts = [pid]
+    if pname:
+        parts.append(pname)
+    parts.append(stem)
+    return "_".join(parts)
+
+
+def study_patient_path(ssr_path: str) -> str:
+    return os.path.join(os.path.dirname(ssr_path), PATIENT_META_FILE)
+
+
+def load_study_meta(ssr_path: str) -> Optional[dict]:
+    p = study_patient_path(ssr_path)
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_study_patient(ssr_path: str) -> Optional[dict]:
+    meta = load_study_meta(ssr_path)
+    if not meta:
+        return None
+    if isinstance(meta.get("patient"), dict):
+        return dict(meta["patient"])
+    return dict(meta)
+
+
+def save_study_meta(ssr_path: str, patient: dict, source: Optional[dict] = None) -> str:
+    """原子保存研究目录下的 `patient.json`，保留已有 `source` 元数据。"""
+    p = study_patient_path(ssr_path)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    existing = load_study_meta(ssr_path) or {}
+    merged_patient = dict(existing.get("patient")) if isinstance(existing.get("patient"), dict) else {}
+    merged_patient.update(patient or {})
+    merged_source = dict(existing.get("source")) if isinstance(existing.get("source"), dict) else {}
+    if source is not None:
+        merged_source.update(source)
+    payload = {
+        "format": "sleepscope-study-1",
+        "patient": merged_patient,
+        "source": merged_source,
+    }
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return p
+
+
+def _iter_local_ssr_files(root_dir: str) -> list[str]:
+    """扫描下载根目录自身及一级子研究目录下的 `.ssr` 文件。"""
+    found: list[str] = []
+    if not root_dir or not os.path.isdir(root_dir):
+        return found
+    try:
+        entries = sorted(os.scandir(root_dir), key=lambda e: e.name)
+    except OSError:
+        return found
+    for ent in entries:
+        try:
+            if ent.is_file() and ent.name.lower().endswith(".ssr") and not ent.name.startswith("._"):
+                found.append(ent.path)
+            elif ent.is_dir() and not ent.name.startswith("."):
+                for sub in sorted(os.scandir(ent.path), key=lambda e: e.name):
+                    if sub.is_file() and sub.name.lower().endswith(".ssr") and not sub.name.startswith("._"):
+                        found.append(sub.path)
+        except OSError:
+            continue
+    return found
+
+
+def find_local_study_matches(root_dir: str, src_name: str, src_size: int,
+                             device_sn: str = "", start_unix: int = 0) -> dict:
+    """在本地下载目录中检索指定设备录音是否已下载或存在同名冲突。"""
+    exact: list[dict] = []
+    name_conflict: list[dict] = []
+    src_base = os.path.basename(src_name)
+    for local_ssr in _iter_local_ssr_files(root_dir):
+        try:
+            local_size = os.path.getsize(local_ssr)
+        except OSError:
+            continue
+        local_base = os.path.basename(local_ssr)
+        meta = load_study_meta(local_ssr)
+        src_meta = meta.get("source") if isinstance(meta, dict) and isinstance(meta.get("source"), dict) else None
+        entry = {
+            "ssr_path": local_ssr,
+            "study_dir": os.path.dirname(local_ssr),
+            "meta": meta,
+        }
+        if src_meta:
+            m_file = str(src_meta.get("file", ""))
+            m_size = int(src_meta.get("size", -1) or -1)
+            m_sn = str(src_meta.get("sn", ""))
+            m_start = int(src_meta.get("start_unix", 0) or 0)
+            same_file = m_file == src_base
+            if not same_file and local_base != src_base:
+                continue
+            sn_ok = (not device_sn) or (not m_sn) or (m_sn == device_sn)
+            start_ok = (not start_unix) or (not m_start) or (m_start == int(start_unix))
+            if same_file and m_size == int(src_size) and sn_ok and start_ok:
+                exact.append(entry)
+            else:
+                name_conflict.append(entry)
+        else:
+            if local_base != src_base:
+                continue
+            if local_size == int(src_size):
+                exact.append(entry)
+            else:
+                name_conflict.append(entry)
+    return {"exact": exact, "name_conflict": name_conflict}
+
+
+def download_ssr_to_study(
+    src_path: str,
+    patient: dict,
+    *,
+    dst_root: Optional[str] = None,
+    overwrite_ssr_path: Optional[str] = None,
+    device_sn: str = "",
+    start_unix: int = 0,
+    progress_cb=None,
+    cancel_event=None,
+    chunk_size: int = 262144,
+    settings_path: Optional[str] = None,
+) -> str:
+    """按方案 B 将设备 `.ssr` 分块下载到本地研究文件夹并写入 `patient.json`。"""
+    pid = str((patient or {}).get("id", "")).strip()
+    if not pid:
+        raise ValueError("Medical Record ID is required")
+
+    src_name = os.path.basename(src_path)
+    created_new_dir = False
+    if overwrite_ssr_path:
+        dst = os.path.abspath(overwrite_ssr_path)
+        study_dir = os.path.dirname(dst)
+        os.makedirs(study_dir, exist_ok=True)
+    else:
+        target_root = ensure_download_dir(dst_root, settings_path=settings_path)
+        base_folder = build_study_dir_name(pid, src_name, str((patient or {}).get("name", "")))
+        study_dir = os.path.join(target_root, base_folder)
+        idx = 1
+        while os.path.exists(study_dir):
+            study_dir = os.path.join(target_root, f"{base_folder}_{idx}")
+            idx += 1
+        os.makedirs(study_dir, exist_ok=False)
+        created_new_dir = True
+        dst = os.path.join(study_dir, src_name)
+
+    total = os.path.getsize(src_path)
+    if os.path.abspath(src_path) == os.path.abspath(dst):
+        if progress_cb is not None:
+            progress_cb(total, total)
+        save_study_meta(dst, patient, source={
+            "sn": device_sn,
+            "file": src_name,
+            "size": int(total),
+            "start_unix": int(start_unix),
+            "downloaded_at": dt.datetime.now().isoformat(timespec="seconds"),
+        })
+        return dst
+
+    part = dst + ".part"
+    copied = 0
+    try:
+        with open(src_path, "rb") as fs, open(part, "wb") as fd:
+            if progress_cb is not None:
+                progress_cb(0, total)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Download cancelled")
+                buf = fs.read(chunk_size)
+                if not buf:
+                    break
+                fd.write(buf)
+                copied += len(buf)
+                if progress_cb is not None:
+                    progress_cb(copied, total)
+        try:
+            shutil.copystat(src_path, part)
+        except OSError:
+            pass
+        os.replace(part, dst)
+    except Exception:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        if created_new_dir:
+            try:
+                if os.path.isdir(study_dir) and not os.listdir(study_dir):
+                    os.rmdir(study_dir)
+            except OSError:
+                pass
+        raise
+
+    save_study_meta(dst, patient, source={
+        "sn": device_sn,
+        "file": src_name,
+        "size": int(total),
+        "start_unix": int(start_unix),
+        "downloaded_at": dt.datetime.now().isoformat(timespec="seconds"),
+    })
+    return dst
+
+
+def erase_sd_recordings(mount_dir: str, filenames: Optional[list[str]] = None) -> tuple[int, list[str]]:
+    """安全擦除设备 U 盘 `REC/` 目录下的 `.ssr` 文件（绝不删除非 `.ssr` 文件或 `REC/` 目录本身）。"""
+    if not mount_dir or not os.path.isdir(mount_dir):
+        raise ValueError(f"Invalid mount directory: {mount_dir}")
+    rec_dir = os.path.join(mount_dir, "REC")
+    if not os.path.isdir(rec_dir):
+        raise ValueError(f"REC directory not found: {rec_dir}")
+
+    targets: list[str] = []
+    if filenames is None:
+        try:
+            names = sorted(os.listdir(rec_dir))
+        except OSError as ex:
+            return 0, [str(ex)]
+        for name in names:
+            if name.lower().endswith(".ssr") and not name.startswith("._"):
+                targets.append(name)
+    else:
+        for fn in filenames:
+            if os.path.basename(fn) != fn or not fn.lower().endswith(".ssr") or fn.startswith("._"):
+                raise ValueError(f"Unsafe filename: {fn}")
+            targets.append(fn)
+
+    deleted = 0
+    errors: list[str] = []
+    for name in targets:
+        full = os.path.join(rec_dir, name)
+        if not os.path.isfile(full):
+            continue
+        try:
+            os.remove(full)
+            deleted += 1
+        except OSError as ex:
+            errors.append(f"{name}: {ex}")
+            continue
+        apple_double = os.path.join(rec_dir, f"._{name}")
+        if os.path.isfile(apple_double):
+            try:
+                os.remove(apple_double)
+            except OSError:
+                pass
+    return deleted, errors

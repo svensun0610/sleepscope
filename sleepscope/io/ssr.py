@@ -254,6 +254,53 @@ def _ldc_raw32_to_khz(raw32: int, clkdiv: int) -> float:
     return (float(fin_div) * fref_khz * float(data28)) / float(1 << 28)
 
 
+DEFAULT_HIDDEN_IMU_CHANNELS = (
+    "Accel X", "Accel Y", "Accel Z", "Gyro X", "Gyro Y", "Gyro Z",
+)
+
+
+def _derive_position_from_acc(
+    ax: np.ndarray, ay: np.ndarray, az: np.ndarray, fs_imu: float, max_t_sec: float
+) -> np.ndarray:
+    """由三轴加速度计估算 1 Hz 体位编码（占位算法，待装盒实戴标定坐标系后替换）。
+
+    编码与 SleepScope 标准 `POSITIONS` 一致：
+      0=仰卧 (Supine), 1=左侧 (Left), 2=右侧 (Right), 3=俯卧 (Prone), 4=直立 (Upright)
+    无有效加速度样本的秒填 NaN。
+    """
+    n_sec = max(1, int(np.ceil(max_t_sec)))
+    out = np.full(n_sec, np.nan, dtype=np.float64)
+    if fs_imu <= 0 or len(ax) == 0:
+        return out
+    n_samp = min(len(ax), len(ay), len(az))
+    for s in range(n_sec):
+        i0 = int(round(s * fs_imu))
+        i1 = int(round((s + 1) * fs_imu))
+        if i0 >= n_samp:
+            break
+        i1 = min(i1, n_samp)
+        if i1 <= i0:
+            i1 = min(i0 + 1, n_samp)
+        sx, sy, sz = ax[i0:i1], ay[i0:i1], az[i0:i1]
+        ok = np.isfinite(sx) & np.isfinite(sy) & np.isfinite(sz)
+        if not ok.any():
+            continue
+        mx = float(np.median(sx[ok]))
+        my = float(np.median(sy[ok]))
+        mz = float(np.median(sz[ok]))
+        if abs(my) >= 0.7:
+            out[s] = 4.0  # 直立（占位）
+        elif mz >= 0.5:
+            out[s] = 0.0  # 仰卧
+        elif mz <= -0.5:
+            out[s] = 3.0  # 俯卧
+        elif mx >= 0.0:
+            out[s] = 1.0  # 左侧
+        else:
+            out[s] = 2.0  # 右侧
+    return out
+
+
 def _merge_flag_artifacts(t_sec: np.ndarray, flags: np.ndarray, spo2_bad: np.ndarray, fs: float) -> list[Event]:
     if len(t_sec) == 0:
         return []
@@ -473,27 +520,35 @@ def read_ssr(path: str) -> Recording:
         mic_peak_data = _empty(fs_m)
     signals["Snore dB"] = Signal("Snore dB", snore_data, fs_m, "dBFS")
 
-    # 0x04 IMU (原始 LSB 无损换算)
+    # 0x04 IMU (原始 LSB 无损换算) + 占位 1 Hz 体位通道
     fs_imu = ch_fs[CH_IMU]
+    imu_sigs: dict[str, Signal] = {}
     if CH_IMU in expanded:
         ts, vals = expanded[CH_IMU]
         mat = np.asarray(vals, dtype=np.float64)
         acc_scale = float(hdr["imu_acc_ug_per_lsb"]) * 1e-6
         gyro_scale = float(hdr["imu_gyro_mdps_per_lsb_x1000"]) * 1e-6
+        acc_arrs = []
         for idx, axis in enumerate(("X", "Y", "Z")):
             nm = f"Accel {axis}"
-            signals[nm] = Signal(nm, _resample_uniform(ts, mat[:, idx] * acc_scale, max_t_sec, fs_imu), fs_imu, "g")
+            a = _resample_uniform(ts, mat[:, idx] * acc_scale, max_t_sec, fs_imu)
+            acc_arrs.append(a)
+            imu_sigs[nm] = Signal(nm, a, fs_imu, "g")
         for idx, axis in enumerate(("X", "Y", "Z")):
             nm = f"Gyro {axis}"
-            signals[nm] = Signal(nm, _resample_uniform(ts, mat[:, 3 + idx] * gyro_scale, max_t_sec, fs_imu), fs_imu, "dps")
+            imu_sigs[nm] = Signal(nm, _resample_uniform(ts, mat[:, 3 + idx] * gyro_scale, max_t_sec, fs_imu), fs_imu, "dps")
+        pos_data = _derive_position_from_acc(acc_arrs[0], acc_arrs[1], acc_arrs[2], fs_imu, max_t_sec)
     else:
         for axis in ("X", "Y", "Z"):
             nm = f"Accel {axis}"
-            signals[nm] = Signal(nm, _empty(fs_imu), fs_imu, "g")
+            imu_sigs[nm] = Signal(nm, _empty(fs_imu), fs_imu, "g")
         for axis in ("X", "Y", "Z"):
             nm = f"Gyro {axis}"
-            signals[nm] = Signal(nm, _empty(fs_imu), fs_imu, "dps")
+            imu_sigs[nm] = Signal(nm, _empty(fs_imu), fs_imu, "dps")
+        pos_data = _empty(1.0)
 
+    signals["Position"] = Signal("Position", pos_data, 1.0, "code")
+    signals.update(imu_sigs)
     signals["Mic Peak dB"] = Signal("Mic Peak dB", mic_peak_data, fs_m, "dBFS")
 
     present_channels = [name for name, sig in signals.items() if np.any(np.isfinite(sig.data))]
@@ -535,5 +590,6 @@ def read_ssr(path: str) -> Recording:
         "time_valid": bool(hdr["time_valid"]),
         "sys_samples": sys_samples,
         "present_channels": present_channels,
+        "default_hidden_channels": list(DEFAULT_HIDDEN_IMU_CHANNELS),
     }
     return rec

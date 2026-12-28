@@ -58,8 +58,10 @@ def main():
     from .gui._font import cjk_font
 
     from .gui.main_window import MainWindow
+    from .i18n import load_saved_language
 
     pg.setConfigOptions(antialias=False, useOpenGL=False)
+    load_saved_language()
     app = QtWidgets.QApplication(sys.argv)
     app.setFont(QtGui.QFont(cjk_font(), 9))
     w = MainWindow()

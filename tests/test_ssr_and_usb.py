@@ -145,9 +145,15 @@ def test_synthetic_all_channels_and_scaling(tmp_path):
         "Nasal Pressure", "Thorax RIP", "Abdomen RIP",
         "Accel X", "Accel Y", "Accel Z",
         "Gyro X", "Gyro Y", "Gyro Z",
-        "SpO2", "Pulse", "Pleth", "Snore dB", "Mic Peak dB",
+        "SpO2", "Pulse", "Pleth", "Snore dB", "Position", "Mic Peak dB",
     }
     assert expected_names.issubset(rec.signals.keys())
+    # 占位体位通道：1 Hz，Accel Z≈+1g -> 0.0 (仰卧)
+    assert rec.signals["Position"].fs == pytest.approx(1.0)
+    assert rec.signals["Position"].data[0] == pytest.approx(0.0)
+    assert set(rec.ssr_meta["default_hidden_channels"]) == {
+        "Accel X", "Accel Y", "Accel Z", "Gyro X", "Gyro Y", "Gyro Z",
+    }
 
     # FLOW: raw=240 / scale=240 -> 1.0 Pa
     assert rec.signals["Nasal Pressure"].data[0] == pytest.approx(1.0, abs=1e-6)
@@ -183,6 +189,28 @@ def test_synthetic_all_channels_and_scaling(tmp_path):
     assert m["pulse"] == "Pulse"
     assert m["pleth"] == "Pleth"
     assert m["snore"] == "Snore dB"
+    assert m["position"] == "Position"
+
+
+def test_ssr_default_channels_hide_imu_show_position(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+    from sleepscope.gui.main_window import MainWindow
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    p = tmp_path / "default_ch.ssr"
+    _write_synthetic_ssr(p, pleth_width=1)
+    rec = read_ssr(str(p))
+
+    w = MainWindow()
+    w._dev_timer.stop()
+    w.load_recording(rec)
+    visible_names = [n for n, _ in w.wave.channels]
+    assert "Position" in visible_names
+    for ch in ("Accel X", "Accel Y", "Accel Z", "Gyro X", "Gyro Y", "Gyro Z"):
+        assert ch not in visible_names
+        assert ch in w.wave.channel_full_order
+    w.close()
 
 
 def test_pleth_16bit_fmt7(tmp_path):
@@ -268,6 +296,7 @@ def test_real_capture_u00001_01(tmp_path):
     assert m["pulse"] == "Pulse"
     assert m["pleth"] == "Pleth"
     assert m["snore"] == "Snore dB"
+    assert m["position"] == "Position"
 
     for name, sig in rec.signals.items():
         role = next((r for r, ch in m.items() if ch == name), "")
@@ -348,5 +377,356 @@ def test_real_capture_20261226_144258_spo2_and_local_time():
     assert 90.0 <= float(spo2_ok.min()) and float(spo2_ok.max()) <= 100.0
     assert len(pr_ok) >= 50
     assert 40.0 <= float(pr_ok.min()) and float(pr_ok.max()) <= 150.0
+
+
+def test_download_dir_and_copy(tmp_path):
+    from sleepscope.io.sleepscreen_usb import (
+        app_root_dir,
+        default_download_dir,
+        download_ssr_file,
+        get_download_dir,
+        set_download_dir,
+    )
+
+    root = os.path.abspath(app_root_dir())
+    assert os.path.isfile(os.path.join(root, "run.py"))
+    assert default_download_dir() == os.path.join(root, "downloads")
+
+    settings = str(tmp_path / "settings.json")
+    assert get_download_dir(settings_path=settings) == default_download_dir()
+
+    custom = tmp_path / "my_recordings"
+    assert set_download_dir(str(custom), settings_path=settings) == os.path.abspath(str(custom))
+    assert get_download_dir(settings_path=settings) == os.path.abspath(str(custom))
+
+    assert set_download_dir(None, settings_path=settings) == default_download_dir()
+    assert get_download_dir(settings_path=settings) == default_download_dir()
+
+    # 复制、同名同内容复用、同名不同大小自动加后缀
+    src_dir = tmp_path / "usb_rec"
+    src_dir.mkdir()
+    src = src_dir / "U00001_01.ssr"
+    src.write_bytes(b"A" * 512)
+
+    dst1 = download_ssr_file(str(src), dst_dir=str(custom))
+    assert dst1 == str(custom / "U00001_01.ssr")
+    assert open(dst1, "rb").read() == b"A" * 512
+
+    # 同文件重复下载 -> 不产生副本
+    dst2 = download_ssr_file(str(src), dst_dir=str(custom))
+    assert dst2 == dst1
+    assert not (custom / "U00001_01_1.ssr").exists()
+
+    # 同名但不同大小 -> 追加 _1 后缀，不覆盖历史记录
+    src.write_bytes(b"B" * 1024)
+    dst3 = download_ssr_file(str(src), dst_dir=str(custom))
+    assert dst3 == str(custom / "U00001_01_1.ssr")
+    assert open(dst1, "rb").read() == b"A" * 512
+    assert open(dst3, "rb").read() == b"B" * 1024
+
+    # 源与目标完全相同时直接返回
+    assert download_ssr_file(dst1, dst_dir=str(custom)) == dst1
+
+
+def test_study_download_duplicates_and_erase_sd(tmp_path):
+    import threading
+
+    from sleepscope.io.sleepscreen_usb import (
+        download_ssr_to_study,
+        erase_sd_recordings,
+        find_local_study_matches,
+        load_study_meta,
+        load_study_patient,
+        save_study_meta,
+    )
+
+    mount = tmp_path / "sd"
+    rec_dir = mount / "REC"
+    rec_dir.mkdir(parents=True)
+    src1 = rec_dir / "20261228_095547.ssr"
+    src2 = rec_dir / "20261228_110000.ssr"
+    keep_txt = rec_dir / "readme.txt"
+    src1.write_bytes(b"X" * 600000)
+    src2.write_bytes(b"Y" * 1024)
+    (rec_dir / "._20261228_095547.ssr").write_bytes(b"mac")
+    keep_txt.write_text("keep", encoding="utf-8")
+
+    dl_root = tmp_path / "downloads"
+
+    # 1) 病历号必填
+    with pytest.raises(ValueError):
+        download_ssr_to_study(str(src1), {"id": "   ", "name": "Alice"}, dst_root=str(dl_root))
+
+    # 2) 按方案 B 创建研究文件夹 + 进度回调 + patient.json
+    ticks = []
+    dst1 = download_ssr_to_study(
+        str(src1),
+        {"id": "P001", "name": "张三", "sex": "男", "age": "45"},
+        dst_root=str(dl_root),
+        device_sn="SN123",
+        start_unix=1798422947,
+        progress_cb=lambda c, t: ticks.append((c, t)),
+    )
+    assert os.path.basename(os.path.dirname(dst1)) == "P001_张三_20261228_095547"
+    assert os.path.isfile(dst1)
+    assert not os.path.exists(dst1 + ".part")
+    assert ticks and ticks[-1] == (600000, 600000)
+
+    pat = load_study_patient(dst1)
+    assert pat["id"] == "P001" and pat["name"] == "张三"
+    # 修改患者信息后仍保留 source 元数据
+    save_study_meta(dst1, {"diagnosis": "OSA"})
+    meta = load_study_meta(dst1)
+    assert meta["patient"]["id"] == "P001" and meta["patient"]["diagnosis"] == "OSA"
+    assert meta["source"]["sn"] == "SN123" and meta["source"]["size"] == 600000
+
+    # 3) 重复检测（精确命中）与同名冲突检测
+    m_exact = find_local_study_matches(str(dl_root), "20261228_095547.ssr", 600000, "SN123", 1798422947)
+    assert len(m_exact["exact"]) == 1 and m_exact["exact"][0]["ssr_path"] == dst1
+    m_conf = find_local_study_matches(str(dl_root), "20261228_095547.ssr", 999999, "SN123", 1798422947)
+    assert not m_conf["exact"] and len(m_conf["name_conflict"]) == 1
+
+    # 4) 另存为新副本 -> 自动追加 _1
+    dst1_dup = download_ssr_to_study(
+        str(src1), {"id": "P001", "name": "张三"}, dst_root=str(dl_root), device_sn="SN123", start_unix=1798422947,
+    )
+    assert dst1_dup != dst1
+    assert os.path.basename(os.path.dirname(dst1_dup)) == "P001_张三_20261228_095547_1"
+
+    # 5) 取消下载 -> 清理 .part 和新建空目录
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(InterruptedError):
+        download_ssr_to_study(
+            str(src2), {"id": "P002"}, dst_root=str(dl_root), cancel_event=ev,
+        )
+    assert not (dl_root / "P002_20261228_110000").exists()
+
+    # 6) 安全擦除 SD 卡：只删指定已下载 .ssr 及其 ._ 文件，保留未下载与非 .ssr
+    deleted, errs = erase_sd_recordings(str(mount), filenames=["20261228_095547.ssr"])
+    assert deleted == 1 and not errs
+    assert not src1.exists() and not (rec_dir / "._20261228_095547.ssr").exists()
+    assert src2.exists() and keep_txt.exists()
+
+    # 非法路径/文件名被拒绝
+    with pytest.raises(ValueError):
+        erase_sd_recordings(str(mount), filenames=["../evil.ssr"])
+    with pytest.raises(ValueError):
+        erase_sd_recordings(str(tmp_path / "no_rec"))
+
+
+def test_waveform_no_extra_hscroll_and_dynamic_seconds():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtCore, QtWidgets
+    import pyqtgraph as pg
+    from sleepscope.gui.waveform import WaveformView
+    from sleepscope.model import Recording, Signal
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    pg.setConfigOptions(antialias=False, useOpenGL=False)
+
+    rec = Recording(
+        path="synth.ssr",
+        signals={"Flow": Signal("Flow", np.sin(np.linspace(0, 20, 12000)), 100.0, "Pa")},
+        start_time=None,
+    )
+    wv = WaveformView()
+    wv.set_recording(rec, [("Flow", "flow")])
+    wv.resize(600, 400)
+    wv.show()
+    _app.processEvents()
+    wv.set_window(0, 30)
+    _app.processEvents()
+
+    assert wv.vscroll.horizontalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOff
+    assert wv.glw.width() <= wv.vscroll.viewport().width()
+    vis_narrow = wv._visible_secs()
+    xr_narrow = wv.shared_plot.vb.viewRange()[0]
+    assert np.isclose(xr_narrow[1] - xr_narrow[0], vis_narrow, atol=0.05)
+
+    wv.resize(1200, 400)
+    _app.processEvents()
+    assert wv.glw.width() <= wv.vscroll.viewport().width()
+    vis_wide = wv._visible_secs()
+    xr_wide = wv.shared_plot.vb.viewRange()[0]
+    assert np.isclose(xr_wide[1] - xr_wide[0], vis_wide, atol=0.05)
+    assert vis_wide > vis_narrow
+    assert vis_wide <= 30.0
+
+    # 分页页码角标：窗口固定角标隐藏，每个可见 30s 分页右上角标注 "k/N"
+    assert wv.page_badge.isHidden()
+    wv.set_window(15, 30)
+    _app.processEvents()
+    vis_span = wv._visible_secs()
+    if 15.0 + vis_span > 35.0:
+        badges = {
+            it.toPlainText().strip(): it.pos().x()
+            for it in wv._items
+            if isinstance(it, pg.TextItem) and "/" in it.toPlainText()
+        }
+        assert "1/4" in badges and "2/4" in badges
+        assert np.isclose(badges["1/4"], 30.0, atol=0.1)
+        assert np.isclose(badges["2/4"], 15.0 + vis_span, atol=0.1)
+    wv.close()
+
+
+def test_waveform_scroll_under_30s():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+    import pyqtgraph as pg
+    from sleepscope.gui.waveform import WaveformView
+    from sleepscope.model import Recording, Signal
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    pg.setConfigOptions(antialias=False, useOpenGL=False)
+
+    rec = Recording(
+        path="scroll.ssr",
+        signals={"Flow": Signal("Flow", np.zeros(12000), 100.0, "Pa")},
+        start_time=None,
+    )
+    wv = WaveformView()
+    wv.set_recording(rec, [("Flow", "flow")])
+    wv.resize(1200, 400)
+    wv.show()
+    app.processEvents()
+
+    for win in (5, 10, 15):
+        wv.set_window(0, win)
+        app.processEvents()
+        step = wv._visible_secs()
+        wv.page(1)
+        app.processEvents()
+        assert np.isclose(wv.t0, step, atol=1e-6), f"win={win}: failed to scroll forward from 0"
+        # 连续向后翻页能越过 30s 边界
+        for _ in range(int(35 // step) + 1):
+            prev = wv.t0
+            wv.page(1)
+            app.processEvents()
+            assert wv.t0 > prev
+        assert wv.t0 > 30.0
+        cur = wv.t0
+        wv.page(-1)
+        app.processEvents()
+        assert np.isclose(wv.t0, cur - step, atol=1e-6)
+
+    # 15s 窗口下分页页码标注：单页内 [0, 15] -> 1/4 在 15s；跨边界 [20, 35] -> 1/4 在 30s, 2/4 在 35s
+    wv.set_window(0, 15)
+    app.processEvents()
+    b0 = {
+        it.toPlainText().strip(): it.pos().x()
+        for it in wv._items
+        if isinstance(it, pg.TextItem) and "/" in it.toPlainText()
+    }
+    assert "1/4" in b0 and np.isclose(b0["1/4"], wv._visible_secs(), atol=0.1)
+
+    wv.set_window(20, 15)
+    app.processEvents()
+    vis = wv._visible_secs()
+    if 20.0 + vis >= 32.0:
+        b1 = {
+            it.toPlainText().strip(): it.pos().x()
+            for it in wv._items
+            if isinstance(it, pg.TextItem) and "/" in it.toPlainText()
+        }
+        assert "1/4" in b1 and np.isclose(b1["1/4"], 30.0, atol=0.1)
+        assert "2/4" in b1 and np.isclose(b1["2/4"], 20.0 + vis, atol=0.1)
+    wv.close()
+
+
+def test_report_templates_and_auto_versioning(tmp_path):
+    from sleepscope.model import AnalysisResult, Event, Recording, Signal
+    from sleepscope.report import (
+        REPORT_TEMPLATES,
+        build_report,
+        get_report_prefs,
+        next_report_path,
+        set_report_prefs,
+        suggest_report_template,
+    )
+
+    study = tmp_path / "P001_study"
+    study.mkdir()
+    rec_path = str(study / "20261228_095547.ssr")
+    open(rec_path, "wb").close()
+
+    # 方案 1：递增版本号 _report_v1.pdf -> _v2.pdf -> _v3.pdf
+    p1 = next_report_path(rec_path)
+    assert p1 == str(study / "20261228_095547_report_v1.pdf")
+    open(p1, "wb").write(b"%PDF-1.4")
+    p2 = next_report_path(rec_path)
+    assert p2 == str(study / "20261228_095547_report_v2.pdf")
+    open(p2, "wb").write(b"%PDF-1.4")
+    assert next_report_path(rec_path) == str(study / "20261228_095547_report_v3.pdf")
+
+    # 无文件路径时退回到 <fallback_dir>/reports/
+    fb = next_report_path(None, fallback_dir=str(tmp_path / "dl"))
+    assert fb == str(tmp_path / "dl" / "reports" / "sleep_study_report_v1.pdf")
+
+    # 偏好记忆
+    cfg = str(tmp_path / "settings.json")
+    set_report_prefs("Test Clinic", "Dr. Lin", settings_path=cfg)
+    assert get_report_prefs(settings_path=cfg) == {"clinic": "Test Clinic", "doctor": "Dr. Lin"}
+
+    # 模板推荐
+    rec = Recording(
+        path=rec_path,
+        signals={
+            "Flow": Signal("Flow", np.sin(np.linspace(0, 10, 600)), 10.0, "Pa"),
+            "SpO2": Signal("SpO2", np.full(60, 96.0), 1.0, "%"),
+        },
+        start_time=None,
+    )
+    res = AnalysisResult(
+        None, None, [Event("Obstructive Apnea", 5.0, 12.0, "flow", {"reduction": 90.0})],
+        {"SpO2": (np.arange(60, dtype=float), np.full(60, 96.0))},
+        {
+            "duration_h": 1.0, "rule": "3A", "index_basis": "TRT",
+            "ahi": 1.0, "ahi_n": 1, "severity": "Normal", "odi": 0.0, "spo2_min": 95.0,
+            "spo2_mean": 96.0, "t90_min": 0.0, "patient": {"id": "P001", "name": "Test"},
+        },
+        {"flow": "Flow", "spo2": "SpO2"}, False,
+    )
+    assert suggest_report_template(rec, res, {"flow": "Flow"}) == "respiratory"
+    assert suggest_report_template(rec, res, {"eeg": "C3-M2"}) == "psg"
+    res.metrics["pap_table"] = [{"pressure": 6.0, "minutes": 30.0, "ahi": 1.2, "cai": 0.0, "arousal_index": 2.0}]
+    assert suggest_report_template(rec, res, {"flow": "Flow"}) == "titration"
+    res.metrics["mslt"] = {"mode": "MSLT", "mean_latency_min": 8.5, "n_soremp": 1,
+                           "naps": [{"latency_min": 8.5, "slept": True, "rem_latency_min": 5.0, "soremp": True}]}
+    assert suggest_report_template(rec, res, {"eeg": "C3-M2"}) == "mslt"
+
+    # 4 种模板全部能正常生成有效 PDF（中英文双语）
+    from sleepscope.i18n import set_language
+    try:
+        for lang in ("en", "zh"):
+            set_language(lang)
+            for tpl in REPORT_TEMPLATES:
+                out = str(tmp_path / f"tpl_{lang}_{tpl}.pdf")
+                build_report(out, rec, res, clinic="Test Clinic", doctor="Dr. Lin", comments="OK", template=tpl)
+                assert os.path.isfile(out)
+                with open(out, "rb") as f:
+                    assert f.read(5) == b"%PDF-"
+    finally:
+        set_language("en")
+
+    # 无血氧信号时：has_valid_spo2 必须为 False，apply_exclusions 不得伪造 0% / T90% 100%
+    from sleepscope.analysis.pipeline import apply_exclusions
+    from sleepscope.report.pdf_report import _has_valid_spo2
+
+    rec_empty = Recording(
+        path=rec_path,
+        signals={"SpO2": Signal("SpO2", np.full(60, np.nan), 1.0, "%")},
+        start_time=None,
+    )
+    res_empty = AnalysisResult(
+        None, None, [],
+        {"SpO2": (np.arange(60, dtype=float), np.full(60, np.nan))},
+        {"spo2_mean": 0.0, "t90_pct": 100.0},
+        {"spo2": "SpO2"}, False,
+    )
+    assert _has_valid_spo2(rec_empty, res_empty, {"spo2": "SpO2"}) is False
+    apply_exclusions(rec_empty, res_empty)
+    assert np.isnan(res_empty.metrics["spo2_mean"])
+    assert np.isnan(res_empty.metrics["t90_pct"])
 
 

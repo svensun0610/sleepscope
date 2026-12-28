@@ -164,23 +164,23 @@ class WaveformView(QtWidgets.QWidget):
         self.shared_plot = None
         self._cross = None
         self._sel_rect = None
+        self._in_layout = False
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         self.glw = pg.GraphicsLayoutWidget()
         self.glw.setBackground("w")
-        # 走纸速度恒定(10mm/s)：画布的像素宽度由"窗口秒数×每秒应占像素数"直接
-        # 算出来、显式设置为固定尺寸，不随窗口拖拽而拉伸/压缩波形的物理比例尺。
-        # 因此这里关闭 widgetResizable——否则 QScrollArea 会把内部widget强制拉伸
-        # 填满视口，使固定尺寸形同虚设。宽/高都可能超出视口，所以两个方向的
-        # 滚动条都按需显示（宽给"同一页内左右查看"，高给"通道数过多上下查看"）。
+        # 画布宽度始终贴合视口宽度，避免在底部时间轴滚动条上方再出现第二条水平滚动条；
+        # 走纸比例尺仍由 _px_per_sec() 决定，窗口变窄时自动显示对应更少的秒数。
+        # 高度在通道数过多时仍按需出现垂直滚动条。
         self.vscroll = QtWidgets.QScrollArea()
         self.vscroll.setWidgetResizable(False)
         self.vscroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.vscroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.vscroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.vscroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         self.vscroll.setWidget(self.glw)
+        self.vscroll.viewport().installEventFilter(self)
         lay.addWidget(self.vscroll)
         # 通道高度模式：auto=尽量铺满、每通道不低于 MIN_ROW，放不下就出滚动条；fit=全部挤进一屏；数字=固定像素
         self.row_mode = "auto"
@@ -191,8 +191,9 @@ class WaveformView(QtWidgets.QWidget):
             "QLabel{background:transparent;color:rgba(31,59,115,200);"
             f"padding:2px 8px;font:bold 10pt '{cjk_font()}';}}")
         self.page_badge.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
-        self.page_badge.raise_()
+        self.page_badge.hide()
         self.scroll = QtWidgets.QScrollBar(QtCore.Qt.Horizontal)
+        self.scroll.setRange(0, 0)
         self.scroll.valueChanged.connect(lambda v: self.set_window(float(v)))
         lay.addWidget(self.scroll)
         self.plots = []
@@ -437,10 +438,11 @@ class WaveformView(QtWidgets.QWidget):
         if plot is None:
             return None
         w = max(1.0, plot.vb.width())
-        tol = 6.0 * self.win / w
+        vis = self._visible_secs()
+        tol = 6.0 * vis / w
         best = None
         for e in self._ev_on_plot(plot):
-            if e.end < self.t0 or e.start > self.t0 + self.win:
+            if e.end < self.t0 or e.start > self.t0 + vis:
                 continue
             if e.type in LINE_TYPES:
                 if abs(x - e.start) < tol:
@@ -543,7 +545,7 @@ class WaveformView(QtWidgets.QWidget):
         if self.result is None:
             return
         self.push_undo()
-        e = Event(etype, self.t0 + self.win / 2, 1.0, "eeg", {"manual": True})
+        e = Event(etype, self.t0 + self._visible_secs() / 2, 1.0, "eeg", {"manual": True})
         self.result.events.append(e)
         self.result.events.sort(key=lambda q: q.start)
         self.eventsEdited.emit()
@@ -560,7 +562,8 @@ class WaveformView(QtWidgets.QWidget):
         x = self.shared_plot.vb.mapSceneToView(ev.scenePos()).x()
         hit = None
         if self.result is not None:
-            hits = [e for e in self._ev_on_plot(p) if e.start <= x <= max(e.end, e.start + 0.02 * self.win)]
+            vis = self._visible_secs()
+            hits = [e for e in self._ev_on_plot(p) if e.start <= x <= max(e.end, e.start + 0.02 * vis)]
             hit = min(hits, key=lambda e: e.duration) if hits else None
         if ev.button() == QtCore.Qt.RightButton:
             if hit:
@@ -571,8 +574,9 @@ class WaveformView(QtWidgets.QWidget):
                 self._channel_menu(p, ev.screenPos())
             return
         if ev.double() and hit is None:
-            # 双击空白：以该点为中心切换到 30 s 判读页
-            self.set_window(x - 15, 30)
+            # 双击空白：以该点为中心切换到 30 s 比例尺判读页
+            self.win = float(min(30.0, self.rec.duration)) if self.rec is not None else 30.0
+            self.set_window(x - self._visible_secs() / 2, self.win)
             self.scaleChanged.emit(30)
             return
         self.selected = hit
@@ -676,7 +680,7 @@ class WaveformView(QtWidgets.QWidget):
         s = self.rec.signals[name]
         y = self._filtered(name, p._role)
         i0 = max(0, int(self.t0 * s.fs))
-        i1 = min(len(y), int((self.t0 + self.win) * s.fs) + 1)
+        i1 = min(len(y), int((self.t0 + self._visible_secs()) * s.fs) + 1)
         seg = y[i0:i1]
         if len(seg) and np.any(np.isfinite(seg)):
             lo, hi = float(np.nanmin(seg)), float(np.nanmax(seg))
@@ -696,7 +700,7 @@ class WaveformView(QtWidgets.QWidget):
         s = self.rec.signals[name]
         y = self._filtered(name, p._role)
         i0 = max(0, int(self.t0 * s.fs))
-        i1 = min(len(y), int((self.t0 + self.win) * s.fs) + 1)
+        i1 = min(len(y), int((self.t0 + self._visible_secs()) * s.fs) + 1)
         seg = y[i0:i1]
         if name in self.inverted:
             seg = -seg
@@ -841,92 +845,51 @@ class WaveformView(QtWidgets.QWidget):
             return
         if win is not None:
             self.win = float(self.rec.duration if win in ("all", 0, None) or win >= self.rec.duration else win)
-        self.t0 = float(np.clip(t0, 0, max(0, self.rec.duration - self.win)))
+        self.t0 = float(t0)
         self._measure = None
-        # 帧号：当前帧 = 可见区域左边缘所在的 30s 帧，从 1 开始计数
-        self.n_frames = max(1, int(np.ceil(self.rec.duration / EPOCH)))
-        self.cur_frame_no = int(self.t0 // EPOCH) + 1   # 1-based
-        self.scroll.blockSignals(True)
-        self.scroll.setRange(0, int(max(0, self.rec.duration - self.win)))
-        self.scroll.setPageStep(int(self.win))
-        self.scroll.setSingleStep(max(1, int(self.win / 2)))
-        self.scroll.setValue(int(self.t0))
-        self.scroll.blockSignals(False)
-        span = (f"{int(self.win)} 秒" if self.win < 60 else f"{self.win / 60:g} 分") \
-            if self.win < self.rec.duration else "全部"
-        self.page_badge.setText(f"第 {self.cur_frame_no} 帧 / 共 {self.n_frames} 帧 · {span}/屏")
-        self.page_badge.adjustSize()
-        self._apply_layout()
-        self._place_badge()
-        self.refresh()
-        self.windowChanged.emit(self.t0, self.win)
+        self._sync_viewport_span(emit=True)
 
     MIN_ROW = 36        # auto 模式下每通道最小像素高度
     AXIS_H = 32         # 底部时间轴高度
-    AXIS_LEFT_W = 4     # 左侧纵轴刻度区宽度(与 _build 里 la.setWidth(4) 一致)，
-                        # 换算走纸宽度时要减去这段，否则绘图区比可用宽度宽几像素
+    AXIS_LEFT_W = 4     # 左侧纵轴刻度区宽度(与 _build 里 la.setWidth(4) 一致)
 
     def _px_per_sec(self):
         """每秒钟波形在屏幕上应占的逻辑像素数。
 
         规则：当窗口最大化时，恰好把 self.win 秒的波形铺满屏幕可用宽度；
-        窗口变小时比例尺不变，波形形状不变，只是可见部分变少（水平滚动条
-        可查看被截掉的部分）。
-
-        计算方式：
-            px_per_sec = (屏幕可用宽度 - AXIS_LEFT_W) / self.win
-
-        "屏幕可用宽度"取窗口当前所在屏幕的 availableGeometry().width()（逻辑
-        像素），每次调用都实时查询——窗口拖到另一块屏幕或屏幕分辨率/缩放变化
-        后，下一次布局计算会自动跟上。
-
-        不再使用 physicalDotsPerInch()，Mac 上该值不可靠。
+        窗口变小时比例尺不变，波形形状不变，画布严格贴合视口宽度，自动显示
+        当前窗口尺寸放得下的秒数（不产生第二条多余的水平滚动条）。
         """
         screen = self.screen() or QtWidgets.QApplication.primaryScreen()
         if screen is not None:
             avail_w = screen.availableGeometry().width()
         else:
-            avail_w = 1280   # 兜底：没有屏幕信息时用保守默认值
+            avail_w = 1280
         draw_w = max(1, avail_w - self.AXIS_LEFT_W)
         win_sec = self.win if self.win > 0 else 30.0
         return draw_w / win_sec
 
     def _visible_secs(self):
-        """当前视口中实际可见的秒数（< self.win 表示窗口比最大化时小）。
-
-        可见秒数 = 视口可用宽度 / px_per_sec，不超过 self.win。
-        翻页步长、"是否需要滚动让下一帧可见"都依赖这个值。
-        """
-        vp_w = max(1, self.vscroll.viewport().width() - self.AXIS_LEFT_W)
-        pps = self._px_per_sec()
-        return min(self.win, vp_w / pps)
+        """当前视口中实际显示的秒数（窗口比最大化窄时自动 < self.win）。"""
+        if self.rec is None:
+            return float(self.win)
+        if self.win >= self.rec.duration - 1e-6:
+            return float(self.rec.duration)
+        raw_vp_w = self.vscroll.viewport().width()
+        if not self.isVisible() and raw_vp_w <= 100:
+            return float(min(self.win, self.rec.duration))
+        vp_draw_w = max(1, raw_vp_w - self.AXIS_LEFT_W)
+        vis = vp_draw_w / self._px_per_sec()
+        return float(min(self.rec.duration, max(0.5, min(self.win, vis))))
 
     def _apply_layout(self):
-        """统一计算画布的像素宽高并显式设为固定尺寸(setFixedSize)。
-
-        宽度：按"每屏秒数(self.win) × px_per_sec"得出画布应有的逻辑像素宽度。
-        当窗口最大化时，这个宽度恰好等于视口宽度，波形铺满不留白也不溢出；
-        窗口变小时，画布宽度不变，出现水平滚动条，波形形状（比例尺）保持
-        完全一致。
-
-        高度：通道数 × 每通道像素高度 + 时间轴，不足视口高度时铺满视口。
-
-        "全部/整夜"概览模式（self.win ≈ 总时长）仍沿用拉伸填满视口的旧行为，
-        因为几小时的记录按固定 px_per_sec 换算宽度会是几万像素，不合适。
-        """
+        """画布宽度始终贴合视口宽度（不出多余水平滚动条）；高度按通道模式计算。"""
         n = len(self.plots)
         vp_w = max(100, self.vscroll.viewport().width())
         vp_h = max(100, self.vscroll.viewport().height())
 
-        is_overview_all = self.rec is not None and self.win >= self.rec.duration - 1e-6
-        if self.rec is not None and self.win > 0 and not is_overview_all:
-            # 画布宽度 = 按当前屏幕最大化宽度推算的 px_per_sec × 本页秒数
-            target_w = int(round(self.win * self._px_per_sec())) + self.AXIS_LEFT_W
-        else:
-            target_w = vp_w
-
         if n == 0:
-            self.glw.setFixedSize(max(1, target_w), vp_h)
+            self.glw.setFixedSize(vp_w, vp_h)
             return
 
         if self.row_mode == "fit":
@@ -936,7 +899,35 @@ class WaveformView(QtWidgets.QWidget):
         else:
             need = n * int(self.row_mode) + self.AXIS_H
         target_h = max(need, vp_h)
-        self.glw.setFixedSize(max(1, target_w), max(1, target_h))
+        self.glw.setFixedSize(vp_w, max(1, target_h))
+
+    def _sync_viewport_span(self, emit=True):
+        if self._in_layout:
+            return
+        self._in_layout = True
+        try:
+            self._apply_layout()
+            self._place_badge()
+            if self.rec is None:
+                return
+            disp = self._visible_secs()
+            self.t0 = float(np.clip(self.t0, 0.0, max(0.0, self.rec.duration - disp)))
+            self.n_frames = max(1, int(np.ceil(self.rec.duration / EPOCH)))
+            self.cur_frame_no = int(self.t0 // EPOCH) + 1
+            max_t0 = int(max(0, np.ceil(self.rec.duration - disp)))
+            self.scroll.blockSignals(True)
+            self.scroll.setRange(0, max_t0)
+            self.scroll.setPageStep(max(1, int(round(disp))))
+            self.scroll.setSingleStep(max(1, int(round(disp / 2))))
+            self.scroll.setValue(int(round(self.t0)))
+            self.scroll.blockSignals(False)
+            self.page_badge.setText("")
+            self.page_badge.hide()
+            self.refresh()
+            if emit:
+                self.windowChanged.emit(self.t0, disp)
+        finally:
+            self._in_layout = False
 
     def set_row_mode(self, mode):
         """mode: 'fit' / 'auto' / 'bigger' / 'smaller'。"""
@@ -953,13 +944,8 @@ class WaveformView(QtWidgets.QWidget):
         self._place_badge()
 
     def _on_screen_changed(self, screen):
-        """窗口移到另一块屏幕时重新计算布局。
-
-        新屏幕的 availableGeometry().width() 可能与旧屏幕不同，
-        px_per_sec 随之变化，需要重新 setFixedSize 画布。
-        """
-        self._apply_layout()
-        self._place_badge()
+        """窗口移到另一块屏幕时重新计算布局与当前窗口可见秒数。"""
+        self._sync_viewport_span(emit=True)
 
     def _place_badge(self):
         if hasattr(self, "page_badge"):
@@ -970,8 +956,7 @@ class WaveformView(QtWidgets.QWidget):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
-        self._apply_layout()
-        self._place_badge()
+        self._sync_viewport_span(emit=True)
 
     def goto_frame(self, n):
         """跳到第 n 帧（1-based）：t0 = (n-1) * 30，让该帧在可见区域左边缘。"""
@@ -979,17 +964,16 @@ class WaveformView(QtWidgets.QWidget):
         self.set_window((n - 1) * EPOCH)
 
     def page(self, n):
-        """翻页：前进/后退当前可见秒数（不是固定 self.win）。
+        """翻页：前进/后退当前可见秒数。
 
-        可见秒数 = 视口可用宽度 / px_per_sec，可能小于 self.win（窗口比最大
-        化时小）。翻完一页后，如果可见秒数 ≥ self.win（窗口已最大化或更宽），
-        自动将起点对齐到 30s 帧边界（向下取整，不跳过数据）。
+        仅当所选比例尺 ≥ 30 s 且视口完整容纳 self.win（如最大化下看 30 s/1 分…）时，
+        才将起点向下对齐到 30 s 帧边界；< 30 s（5/10/15 s）或窄窗模式下按可见秒数
+        连续滚动，避免 floor 到 30 s 边界后卡死回弹到起点。
         """
         import math
         step = self._visible_secs()
         new_t0 = self.t0 + n * step
-        # 可见秒数 ≥ self.win：最大化状态，对齐到帧边界（floor，不跳过数据）
-        if self._visible_secs() >= self.win - 1e-6:
+        if self.win >= EPOCH and step >= self.win - 1e-6:
             new_t0 = math.floor(new_t0 / EPOCH) * EPOCH
         self.set_window(new_t0)
 
@@ -998,7 +982,7 @@ class WaveformView(QtWidgets.QWidget):
         opts = [s for s in SCALES if s < full] + [full]
         cur = min(range(len(opts)), key=lambda i: abs(opts[i] - self.win))
         j = int(np.clip(cur + step, 0, len(opts) - 1))
-        center = self.t0 + self.win / 2
+        center = self.t0 + self._visible_secs() / 2
         w = opts[j]
         self.set_window((center // w) * w if w < full else 0, w)   # 跳到包含中心的那一页
         self.scaleChanged.emit(w)
@@ -1008,7 +992,7 @@ class WaveformView(QtWidgets.QWidget):
             return
         evs = [e for e in self.result.events if (not self.nav_filter or e.type == self.nav_filter)
                and e.type not in ("Body Position Change",)]
-        ref = self.selected.start if self.selected else self.t0 + (self.win if direction > 0 else 0)
+        ref = self.selected.start if self.selected else self.t0 + (self._visible_secs() if direction > 0 else 0)
         if direction > 0:
             cand = [e for e in evs if e.start > ref + 1e-6]
             e = cand[0] if cand else None
@@ -1020,16 +1004,21 @@ class WaveformView(QtWidgets.QWidget):
 
     def select_event(self, e):
         self.selected = e
-        self.set_window(e.start - self.win / 3)
+        self.set_window(e.start - self._visible_secs() / 3)
         self.eventSelected.emit(e)
 
     def refresh(self):
         if self.rec is None or not self.plots:
             return
-        t0, t1 = self.t0, self.t0 + self.win
+        disp = self._visible_secs()
+        t0, t1 = self.t0, self.t0 + disp
         sp = self.shared_plot
-        if self.win <= 30:
-            sp.getAxis("bottom").setTickSpacing(5 if self.win > 10 else 1, 1)
+        if disp <= 5:
+            sp.getAxis("bottom").setTickSpacing(1, 0.2)
+        elif disp <= 10:
+            sp.getAxis("bottom").setTickSpacing(1, 0.5)
+        elif disp <= 30:
+            sp.getAxis("bottom").setTickSpacing(5, 1)
         else:
             sp.getAxis("bottom").setTickSpacing()
         for it in self._items:
@@ -1149,11 +1138,44 @@ class WaveformView(QtWidgets.QWidget):
                 hl.setZValue(-18)
                 sp.addItem(hl)
                 self._items.append(hl)
-        # 分析范围外（关灯前 / 开灯后）灰色遮罩——同样只需一个，天然贯穿全部通道高度
+            # 在每个可见 30 s 分页的右上角标注简明页码（如 111/293）
+            from ._font import cjk_font
+            n_frames = getattr(self, "n_frames", max(1, int(np.ceil(self.rec.duration / EPOCH))))
+            vp_draw_w = max(100, self.vscroll.viewport().width() - self.AXIS_LEFT_W)
+            px_per_sec_vis = vp_draw_w / max(1e-6, disp)
+            k_first = max(0, int(t0 // EPOCH))
+            k_last = min(n_frames, int(np.ceil(t1 / EPOCH)))
+            for k in range(k_first, k_last):
+                e_start = max(k * EPOCH, t0)
+                e_end = min((k + 1) * EPOCH, t1)
+                if (e_end - e_start) * px_per_sec_vis < 65.0:
+                    continue
+                is_cur = (k == cur_frame)
+                col = "#1f3b73" if is_cur else "#6b7c93"
+                fw = "700" if is_cur else "600"
+                tag = pg.TextItem(anchor=(1, 0))
+                tag.setHtml(
+                    f'<span style="font-family:{cjk_font()};font-size:9pt;font-weight:{fw};'
+                    f'color:{col};background-color:rgba(255,255,255,190);">&nbsp;{k + 1}/{n_frames}&nbsp;</span>'
+                )
+                tag.setZValue(55)
+                tag.setPos(e_end, n_ch)
+                sp.addItem(tag)
+                self._items.append(tag)
+        # 分析范围外（关灯前 / 开灯后 / 多段关开之间的间隔）灰色遮罩
         if self.result is not None:
-            from ..analysis.pipeline import analysis_period
-            a0, a1 = analysis_period(self.result.events, self.rec.duration)
-            for x0, x1 in ((0.0, a0), (a1, self.rec.duration)):
+            from ..analysis.pipeline import analysis_periods
+            dur = float(self.rec.duration)
+            periods = analysis_periods(self.result.events, dur)
+            excluded = []
+            cur = 0.0
+            for a0, a1 in periods:
+                if a0 > cur:
+                    excluded.append((cur, a0))
+                cur = max(cur, a1)
+            if cur < dur:
+                excluded.append((cur, dur))
+            for x0, x1 in excluded:
                 if x1 > x0 and x1 > t0 and x0 < t1:
                     r = pg.LinearRegionItem((max(x0, t0), min(x1, t1)), movable=False,
                                             brush=pg.mkBrush(110, 110, 110, 45), pen=pg.mkPen(None))
@@ -1277,6 +1299,9 @@ class WaveformView(QtWidgets.QWidget):
 
     # ------------------------------------------------------------ 键盘
     def eventFilter(self, obj, ev):
+        if obj is self.vscroll.viewport() and ev.type() == QtCore.QEvent.Resize:
+            self._sync_viewport_span(emit=True)
+            return False
         if obj is self.glw and ev.type() == QtCore.QEvent.KeyPress:
             self.keyPressEvent(ev)
             return ev.isAccepted()
@@ -1289,9 +1314,9 @@ class WaveformView(QtWidgets.QWidget):
         if k == QtCore.Qt.Key_Z and ctrl:
             self.undo()
         elif k == QtCore.Qt.Key_Left:
-            self.set_window(self.t0 - self.win / 2)
+            self.set_window(self.t0 - self._visible_secs() / 2)
         elif k == QtCore.Qt.Key_Right:
-            self.set_window(self.t0 + self.win / 2)
+            self.set_window(self.t0 + self._visible_secs() / 2)
         elif k in (QtCore.Qt.Key_PageDown, QtCore.Qt.Key_Space):
             self.page(1)
         elif k == QtCore.Qt.Key_PageUp:

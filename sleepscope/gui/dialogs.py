@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 import os
-import shutil
+import threading
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..channels import ROLE_CN, ROLES, role_name
 from ..dsp.filters import DISPLAY_FILTERS
@@ -402,20 +402,40 @@ class ChannelFilterDialog(QtWidgets.QDialog):
 
 
 class ReportDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, default_template="psg", clinic="", doctor="", comments="", save_preview=""):
         super().__init__(parent)
+        from ..report import REPORT_TEMPLATES
         self.setWindowTitle(tr("Generate Report"))
+        self.resize(460, 320)
         form = QtWidgets.QFormLayout(self)
-        self.clinic = QtWidgets.QLineEdit(tr("Sleep Center"))
-        self.doctor = QtWidgets.QLineEdit()
-        self.comments = QtWidgets.QPlainTextEdit()
+        self.template = QtWidgets.QComboBox()
+        for key, label in REPORT_TEMPLATES.items():
+            self.template.addItem(tr(label), key)
+        idx = self.template.findData(default_template)
+        if idx >= 0:
+            self.template.setCurrentIndex(idx)
+        self.clinic = QtWidgets.QLineEdit(clinic or tr("Sleep Center"))
+        self.doctor = QtWidgets.QLineEdit(doctor or "")
+        self.comments = QtWidgets.QPlainTextEdit(comments or "")
+        form.addRow(tr("Report Template"), self.template)
         form.addRow(tr("Institution Name"), self.clinic)
         form.addRow(tr("Scoring Physician"), self.doctor)
         form.addRow(tr("Physician's Comments"), self.comments)
+        if save_preview:
+            lbl = QtWidgets.QLabel(tr("Auto-save to: {path}", path=save_preview))
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("color:#666;font-size:8pt;")
+            form.addRow(lbl)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        ok_btn = bb.button(QtWidgets.QDialogButtonBox.Ok)
+        if ok_btn is not None:
+            ok_btn.setText(tr("Generate & Open"))
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+
+    def selected_template(self) -> str:
+        return str(self.template.currentData() or "psg")
 
 
 class DeviceImportDialog(QtWidgets.QDialog):
@@ -443,15 +463,56 @@ class DeviceImportDialog(QtWidgets.QDialog):
         return self.combo.currentData()
 
 
+class _DownloadThread(QtCore.QThread):
+    progress = QtCore.Signal(int, int)
+    finished_ok = QtCore.Signal(str)
+    failed = QtCore.Signal(str)
+    cancelled = QtCore.Signal()
+
+    def __init__(self, src_path, patient, *, overwrite_ssr_path=None, device_sn="", start_unix=0, parent=None):
+        super().__init__(parent)
+        self._src_path = src_path
+        self._patient = dict(patient)
+        self._overwrite_ssr_path = overwrite_ssr_path
+        self._device_sn = device_sn
+        self._start_unix = int(start_unix or 0)
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        from ..io.sleepscreen_usb import download_ssr_to_study
+        try:
+            dst = download_ssr_to_study(
+                self._src_path,
+                self._patient,
+                overwrite_ssr_path=self._overwrite_ssr_path,
+                device_sn=self._device_sn,
+                start_unix=self._start_unix,
+                progress_cb=lambda c, t: self.progress.emit(int(c), int(t)),
+                cancel_event=self._cancel,
+            )
+        except InterruptedError:
+            self.cancelled.emit()
+        except Exception as ex:
+            self.failed.emit(str(ex))
+        else:
+            self.finished_ok.emit(dst)
+
+
 class SleepScreenDeviceDialog(QtWidgets.QDialog):
-    """SleepScreen V1 USB 设备管理弹窗：查看状态/电池/RTC/故障、手动校时及直接打开/复制 .ssr 文件。"""
+    """SleepScreen V1 USB 设备管理弹窗：查看状态/电池/RTC/故障、校时、按次下载（含必填病历号）、重复检测与安全擦除 SD 卡。"""
 
     def __init__(self, snapshot, on_open_path, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr("SleepScreen V1 Device"))
-        self.resize(620, 420)
+        self.resize(780, 600)
         self._snapshot = snapshot
         self._on_open_path = on_open_path
+        self._extra_patient = {}
+        self._dl_thread = None
+        self._active_patient = None
 
         lay = QtWidgets.QVBoxLayout(self)
         self.info_label = QtWidgets.QLabel()
@@ -459,46 +520,167 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         self.info_label.setStyleSheet("padding:6px;background:#f5f7fa;border:1px solid #d9dee7;border-radius:4px;")
         lay.addWidget(self.info_label)
 
-        self.table = QtWidgets.QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels([tr("File Name"), tr("Duration"), tr("Size"), tr("Modified")])
+        self.table = QtWidgets.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels([
+            tr("File Name"), tr("Duration"), tr("Size"), tr("Modified"), tr("Local Status"),
+        ])
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.cellDoubleClicked.connect(lambda _r, _c: self._open_selected())
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        self.table.cellDoubleClicked.connect(lambda _r, _c: self._download_selected())
         lay.addWidget(self.table, 1)
+
+        # 患者信息（病历号为唯一必填标识）
+        pbox = QtWidgets.QGroupBox(tr("Patient Information (Medical Record ID required)"))
+        pg = QtWidgets.QGridLayout(pbox)
+        pg.setContentsMargins(8, 6, 8, 6)
+        pg.setHorizontalSpacing(8)
+        pg.setVerticalSpacing(6)
+        self.p_id = QtWidgets.QLineEdit()
+        self.p_id.setPlaceholderText(tr("Required (unique ID)"))
+        self.p_name = QtWidgets.QLineEdit()
+        self.p_sex = QtWidgets.QComboBox()
+        self.p_sex.addItems(["", "男", "女"])
+        self.p_age = QtWidgets.QLineEdit()
+        self.p_age.setMaximumWidth(64)
+        self.p_height = QtWidgets.QLineEdit()
+        self.p_height.setMaximumWidth(72)
+        self.p_weight = QtWidgets.QLineEdit()
+        self.p_weight.setMaximumWidth(72)
+        self.p_diag = QtWidgets.QLineEdit()
+        self.btn_more_patient = QtWidgets.QPushButton(tr("More / Scales…"))
+        self.btn_more_patient.clicked.connect(self._open_full_patient_dialog)
+        self.patient_hint = QtWidgets.QLabel("")
+        self.patient_hint.setStyleSheet("color:#0a7d32;font-size:8pt;")
+
+        pg.addWidget(QtWidgets.QLabel(tr("Medical Record ID *")), 0, 0)
+        pg.addWidget(self.p_id, 0, 1)
+        pg.addWidget(QtWidgets.QLabel(tr("Name")), 0, 2)
+        pg.addWidget(self.p_name, 0, 3)
+        pg.addWidget(QtWidgets.QLabel(tr("Sex")), 0, 4)
+        pg.addWidget(self.p_sex, 0, 5)
+        pg.addWidget(QtWidgets.QLabel(tr("Age")), 0, 6)
+        pg.addWidget(self.p_age, 0, 7)
+
+        pg.addWidget(QtWidgets.QLabel(tr("Height (cm)")), 1, 0)
+        pg.addWidget(self.p_height, 1, 1)
+        pg.addWidget(QtWidgets.QLabel(tr("Weight (kg)")), 1, 2)
+        pg.addWidget(self.p_weight, 1, 3)
+        pg.addWidget(QtWidgets.QLabel(tr("Diagnosis / Notes")), 1, 4)
+        pg.addWidget(self.p_diag, 1, 5, 1, 2)
+        pg.addWidget(self.btn_more_patient, 1, 7)
+        pg.addWidget(self.patient_hint, 2, 0, 1, 8)
+        lay.addWidget(pbox)
+
+        # 下载路径行
+        dir_row = QtWidgets.QHBoxLayout()
+        self.dl_dir_label = QtWidgets.QLabel()
+        self.dl_dir_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.dl_dir_label.setStyleSheet("color:#555;font-size:8.5pt;")
+        self.btn_change_dir = QtWidgets.QPushButton(tr("Change…"))
+        self.btn_change_dir.clicked.connect(self._change_download_dir)
+        self.btn_reset_dir = QtWidgets.QPushButton(tr("Default"))
+        self.btn_reset_dir.clicked.connect(self._reset_download_dir)
+        dir_row.addWidget(self.dl_dir_label, 1)
+        dir_row.addWidget(self.btn_change_dir)
+        dir_row.addWidget(self.btn_reset_dir)
+        lay.addLayout(dir_row)
+
+        # 下载进度条（默认隐藏）
+        prog_row = QtWidgets.QHBoxLayout()
+        self.dl_progress = QtWidgets.QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setTextVisible(True)
+        self.btn_cancel_dl = QtWidgets.QPushButton(tr("Cancel"))
+        self.btn_cancel_dl.clicked.connect(self._cancel_download)
+        prog_row.addWidget(self.dl_progress, 1)
+        prog_row.addWidget(self.btn_cancel_dl)
+        self.dl_prog_widget = QtWidgets.QWidget()
+        self.dl_prog_widget.setLayout(prog_row)
+        self.dl_prog_widget.hide()
+        lay.addWidget(self.dl_prog_widget)
 
         btns = QtWidgets.QHBoxLayout()
         self.btn_sync = QtWidgets.QPushButton(tr("Sync Time Now"))
         self.btn_sync.clicked.connect(self._sync_time)
         self.btn_refresh = QtWidgets.QPushButton(tr("Refresh"))
         self.btn_refresh.clicked.connect(self._refresh)
-        self.btn_copy = QtWidgets.QPushButton(tr("Copy & Open Locally…"))
-        self.btn_copy.clicked.connect(self._copy_and_open)
-        self.btn_open = QtWidgets.QPushButton(tr("Open Selected"))
-        self.btn_open.setDefault(True)
-        self.btn_open.clicked.connect(self._open_selected)
-        btn_close = QtWidgets.QPushButton(tr("Close"))
-        btn_close.clicked.connect(self.accept)
+        self.btn_erase = QtWidgets.QPushButton(tr("Erase SD Data…"))
+        self.btn_erase.setStyleSheet("QPushButton{color:#b00020;}")
+        self.btn_erase.clicked.connect(self._erase_sd)
+        self.chk_open_after = QtWidgets.QCheckBox(tr("Open after download"))
+        self.chk_open_after.setChecked(True)
+        self.chk_open_after.toggled.connect(self._update_download_btn_text)
+        self.btn_download = QtWidgets.QPushButton(tr("Download & Open"))
+        self.btn_download.setDefault(True)
+        self.btn_download.clicked.connect(self._download_selected)
+        self.btn_close = QtWidgets.QPushButton(tr("Close"))
+        self.btn_close.clicked.connect(self.reject)
         btns.addWidget(self.btn_sync)
         btns.addWidget(self.btn_refresh)
+        btns.addWidget(self.btn_erase)
         btns.addStretch(1)
-        btns.addWidget(self.btn_copy)
-        btns.addWidget(self.btn_open)
-        btns.addWidget(btn_close)
+        btns.addWidget(self.chk_open_after)
+        btns.addWidget(self.btn_download)
+        btns.addWidget(self.btn_close)
         lay.addLayout(btns)
 
+        self._refresh_download_dir()
         self._render()
+
+    def _update_download_btn_text(self, checked):
+        self.btn_download.setText(tr("Download & Open") if checked else tr("Download"))
+
+    def _collect_patient(self) -> dict:
+        p = dict(self._extra_patient)
+        p["id"] = self.p_id.text().strip()
+        p["name"] = self.p_name.text().strip()
+        p["sex"] = self.p_sex.currentText().strip()
+        p["age"] = self.p_age.text().strip()
+        p["height"] = self.p_height.text().strip()
+        p["weight"] = self.p_weight.text().strip()
+        p["diagnosis"] = self.p_diag.text().strip()
+        try:
+            h, w = float(p["height"]) / 100.0, float(p["weight"])
+            if h > 0:
+                p["bmi"] = f"{w / h / h:.1f}"
+        except Exception:
+            pass
+        return p
+
+    def _apply_patient(self, p: dict):
+        self.p_id.setText(str(p.get("id", "")))
+        self.p_name.setText(str(p.get("name", "")))
+        sex = str(p.get("sex", ""))
+        idx = self.p_sex.findText(sex)
+        self.p_sex.setCurrentIndex(idx if idx >= 0 else 0)
+        self.p_age.setText(str(p.get("age", "")))
+        self.p_height.setText(str(p.get("height", "")))
+        self.p_weight.setText(str(p.get("weight", "")))
+        self.p_diag.setText(str(p.get("diagnosis", "")))
+        self._extra_patient = {
+            k: v for k, v in p.items()
+            if k not in ("id", "name", "sex", "age", "height", "weight", "diagnosis")
+        }
+
+    def _open_full_patient_dialog(self):
+        from .tools_windows import PatientDialog
+        dlg = PatientDialog(self._collect_patient(), self)
+        if dlg.exec():
+            self._apply_patient(dlg.info())
 
     def _render(self):
         s = self._snapshot
         if s is None:
             self.info_label.setText(tr("No SleepScreen V1 device detected. Connect USB-C after powering on."))
             self.btn_sync.setEnabled(False)
-            self.btn_copy.setEnabled(False)
-            self.btn_open.setEnabled(False)
+            self.btn_erase.setEnabled(False)
+            self.btn_download.setEnabled(False)
             self.table.setRowCount(0)
+            self.patient_hint.setText("")
             return
 
         self.btn_sync.setEnabled(True)
@@ -516,9 +698,13 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             f"<b>USB Drive:</b> {mount_txt} &nbsp;|&nbsp; <b>Port:</b> {s.port}"
         )
 
+        from ..io.sleepscreen_usb import find_local_study_matches, get_download_dir
         from ..io.ssr import quick_ssr_summary
         from ..utils import fmt_hms
 
+        dl_root = get_download_dir()
+        prev_row = max(0, self.table.currentRow())
+        self.table.blockSignals(True)
         self.table.setRowCount(len(s.ssr_files))
         for i, (full, name, sz, mtime) in enumerate(s.ssr_files):
             summary = quick_ssr_summary(full)
@@ -530,29 +716,65 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             else:
                 dur_txt = fmt_hms(dur_s)
             sz_txt = f"{sz / (1024 * 1024):.2f} MB" if sz >= 1024 * 1024 else f"{sz / 1024:.1f} KB"
-            if summary.get("time_valid") and summary.get("start_unix"):
-                mt_txt = dt.datetime.fromtimestamp(summary["start_unix"]).strftime("%Y-%m-%d %H:%M:%S")
+            start_unix = int(summary["start_unix"]) if summary.get("time_valid") and summary.get("start_unix") else 0
+            if start_unix:
+                mt_txt = dt.datetime.fromtimestamp(start_unix).strftime("%Y-%m-%d %H:%M:%S")
             else:
                 mt_txt = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            matches = find_local_study_matches(dl_root, name, sz, device_sn=s.sn, start_unix=start_unix)
+            is_downloaded = bool(matches["exact"])
+            status_txt = tr("Downloaded") if is_downloaded else tr("Not Downloaded")
+
             it_name = QtWidgets.QTableWidgetItem(name)
-            it_name.setData(QtCore.Qt.UserRole, full)
+            it_name.setData(QtCore.Qt.UserRole, {
+                "full": full,
+                "name": name,
+                "size": sz,
+                "start_unix": start_unix,
+                "matches": matches,
+            })
+            it_status = QtWidgets.QTableWidgetItem(status_txt)
+            it_status.setForeground(QtGui.QColor("#0a7d32") if is_downloaded else QtGui.QColor("#777777"))
+            if is_downloaded:
+                it_status.setToolTip(matches["exact"][0]["ssr_path"])
             self.table.setItem(i, 0, it_name)
             self.table.setItem(i, 1, QtWidgets.QTableWidgetItem(dur_txt))
             self.table.setItem(i, 2, QtWidgets.QTableWidgetItem(sz_txt))
             self.table.setItem(i, 3, QtWidgets.QTableWidgetItem(mt_txt))
+            self.table.setItem(i, 4, it_status)
         self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+
         has_files = len(s.ssr_files) > 0
         if has_files:
-            self.table.selectRow(0)
-        self.btn_copy.setEnabled(has_files)
-        self.btn_open.setEnabled(has_files)
+            self.table.selectRow(min(prev_row, len(s.ssr_files) - 1))
+            self._on_row_selected()
+        else:
+            self.patient_hint.setText("")
+        self.btn_download.setEnabled(has_files)
+        self.btn_erase.setEnabled(bool(s.mount_dir) and has_files)
 
-    def _selected_path(self):
+    def _selected_entry(self):
         row = self.table.currentRow()
         if row < 0:
             return None
         it = self.table.item(row, 0)
         return it.data(QtCore.Qt.UserRole) if it else None
+
+    def _on_row_selected(self):
+        ent = self._selected_entry()
+        if not ent:
+            self.patient_hint.setText("")
+            return
+        exact = ent["matches"]["exact"]
+        if exact:
+            meta = exact[0].get("meta") or {}
+            pat = meta.get("patient") if isinstance(meta.get("patient"), dict) else None
+            if pat:
+                self._apply_patient(pat)
+                self.patient_hint.setText(tr("Loaded saved patient info from local record"))
+                return
+        self.patient_hint.setText("")
 
     def _sync_time(self):
         if self._snapshot is None:
@@ -573,31 +795,248 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         self._snapshot = probe_and_sync_device(auto_sync=False, port_hint=hint)
         self._render()
 
-    def _open_selected(self):
-        p = self._selected_path()
-        if not p:
-            return
-        self.accept()
-        self._on_open_path(p)
+    def _refresh_download_dir(self):
+        from ..io.sleepscreen_usb import get_download_dir
+        path = get_download_dir()
+        self.dl_dir_label.setText(tr("Download folder: {path}", path=path))
+        self.dl_dir_label.setToolTip(path)
 
-    def _copy_and_open(self):
-        p = self._selected_path()
-        if not p:
+    def _change_download_dir(self):
+        from ..io.sleepscreen_usb import get_download_dir, set_download_dir
+        cur = get_download_dir()
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, tr("Download Folder…"), cur if os.path.isdir(cur) else "")
+        if not d:
             return
-        dst_dir = QtWidgets.QFileDialog.getExistingDirectory(self, tr("Choose local folder to save .ssr"), "")
-        if not dst_dir:
+        set_download_dir(d)
+        self._refresh_download_dir()
+        self._render()
+
+    def _reset_download_dir(self):
+        from ..io.sleepscreen_usb import set_download_dir
+        set_download_dir(None)
+        self._refresh_download_dir()
+        self._render()
+
+    def _set_busy(self, busy: bool):
+        for w in (
+            self.table, self.btn_sync, self.btn_refresh, self.btn_erase,
+            self.btn_download, self.btn_change_dir, self.btn_reset_dir,
+            self.btn_more_patient, self.chk_open_after,
+            self.p_id, self.p_name, self.p_sex, self.p_age,
+            self.p_height, self.p_weight, self.p_diag, self.btn_close,
+        ):
+            w.setEnabled(not busy)
+        self.dl_prog_widget.setVisible(busy)
+        self.btn_cancel_dl.setEnabled(busy)
+
+    def _download_selected(self):
+        if self._dl_thread is not None and self._dl_thread.isRunning():
             return
-        dst = os.path.join(dst_dir, os.path.basename(p))
+        ent = self._selected_entry()
+        if not ent or self._snapshot is None:
+            return
+        from ..io.sleepscreen_usb import find_local_study_matches, get_download_dir, save_study_meta
+
+        dl_root = get_download_dir()
+        matches = find_local_study_matches(
+            dl_root, ent["name"], ent["size"],
+            device_sn=self._snapshot.sn, start_unix=ent["start_unix"],
+        )
+        exact = matches["exact"]
+        conflicts = matches["name_conflict"]
+
+        patient = self._collect_patient()
+        if not patient["id"] and exact:
+            meta = exact[0].get("meta") or {}
+            saved_pat = meta.get("patient") if isinstance(meta.get("patient"), dict) else None
+            if saved_pat and saved_pat.get("id"):
+                self._apply_patient(saved_pat)
+                patient = self._collect_patient()
+
+        if not patient["id"]:
+            QtWidgets.QMessageBox.warning(
+                self, tr("Download Failed"), tr("Please enter Medical Record ID (required)."),
+            )
+            self.p_id.setFocus()
+            return
+
+        overwrite_path = None
+        if exact:
+            local_ssr = exact[0]["ssr_path"]
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setWindowTitle(tr("Recording Already Downloaded"))
+            box.setText(tr("This recording already exists on your computer:\n{path}", path=local_ssr))
+            btn_open_local = box.addButton(tr("Open Local Copy"), QtWidgets.QMessageBox.AcceptRole)
+            btn_redownload = box.addButton(tr("Re-download (Overwrite)"), QtWidgets.QMessageBox.DestructiveRole)
+            btn_new_copy = box.addButton(tr("Save as New Copy"), QtWidgets.QMessageBox.ActionRole)
+            box.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(btn_open_local)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_open_local:
+                try:
+                    save_study_meta(local_ssr, patient)
+                except OSError:
+                    pass
+                if self.chk_open_after.isChecked():
+                    self.accept()
+                    self._on_open_path(local_ssr, patient)
+                else:
+                    self._render()
+                return
+            if clicked is btn_redownload:
+                overwrite_path = local_ssr
+            elif clicked is btn_new_copy:
+                overwrite_path = None
+            else:
+                return
+        elif conflicts:
+            local_ssr = conflicts[0]["ssr_path"]
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle(tr("File Name Conflict"))
+            box.setText(
+                tr("A different recording with the same name already exists:\n{path}\nHow would you like to save this file?",
+                   path=local_ssr),
+            )
+            btn_new_copy = box.addButton(tr("Save as New Copy"), QtWidgets.QMessageBox.AcceptRole)
+            btn_overwrite = box.addButton(tr("Overwrite Existing"), QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(btn_new_copy)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_new_copy:
+                overwrite_path = None
+            elif clicked is btn_overwrite:
+                overwrite_path = local_ssr
+            else:
+                return
+
+        self._active_patient = patient
+        self.dl_progress.setValue(0)
+        self.dl_progress.setFormat(tr("Downloading…"))
+        self._set_busy(True)
+        th = _DownloadThread(
+            ent["full"], patient,
+            overwrite_ssr_path=overwrite_path,
+            device_sn=self._snapshot.sn,
+            start_unix=ent["start_unix"],
+            parent=self,
+        )
+        th.progress.connect(self._on_download_progress)
+        th.finished_ok.connect(self._on_download_done)
+        th.cancelled.connect(self._on_download_cancelled)
+        th.failed.connect(self._on_download_failed)
+        self._dl_thread = th
+        th.start()
+
+    def _on_download_progress(self, copied: int, total: int):
+        pct = int(round(copied * 100.0 / total)) if total > 0 else 0
+        self.dl_progress.setValue(max(0, min(100, pct)))
+        self.dl_progress.setFormat(
+            tr("Downloading {done:.1f} / {total:.1f} MB ({pct}%)",
+               done=copied / (1024 * 1024), total=total / (1024 * 1024), pct=pct),
+        )
+
+    def _on_download_done(self, dst: str):
+        self._set_busy(False)
+        patient = self._active_patient
+        self._active_patient = None
+        if self.chk_open_after.isChecked():
+            self.accept()
+            self._on_open_path(dst, patient)
+        else:
+            self._render()
+            QtWidgets.QMessageBox.information(self, tr("Download"), tr("Saved to:\n{path}", path=dst))
+
+    def _on_download_cancelled(self):
+        self._set_busy(False)
+        self._active_patient = None
+
+    def _on_download_failed(self, msg: str):
+        self._set_busy(False)
+        self._active_patient = None
+        QtWidgets.QMessageBox.critical(self, tr("Download Failed"), msg)
+
+    def _cancel_download(self):
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            self.btn_cancel_dl.setEnabled(False)
+            self.dl_progress.setFormat(tr("Cancelling…"))
+            self._dl_thread.cancel()
+
+    def _erase_sd(self):
+        s = self._snapshot
+        if s is None or not s.mount_dir or not s.ssr_files:
+            return
+        from ..io.sleepscreen_usb import erase_sd_recordings, find_local_study_matches, get_download_dir
+        from ..io.ssr import quick_ssr_summary
+
+        dl_root = get_download_dir()
+        downloaded_names = []
+        undownloaded_names = []
+        total_bytes = 0
+        for full, name, sz, _mtime in s.ssr_files:
+            total_bytes += sz
+            summary = quick_ssr_summary(full)
+            start_unix = int(summary["start_unix"]) if summary.get("time_valid") and summary.get("start_unix") else 0
+            matches = find_local_study_matches(dl_root, name, sz, device_sn=s.sn, start_unix=start_unix)
+            if matches["exact"]:
+                downloaded_names.append(name)
+            else:
+                undownloaded_names.append(name)
+
+        total_n = len(s.ssr_files)
+        total_mb = total_bytes / (1024 * 1024)
+        msg = tr("SD card has {n} recording(s) ({mb:.1f} MB).", n=total_n, mb=total_mb)
+        if undownloaded_names:
+            msg += "\n\n" + tr(
+                "Warning: {n} file(s) have NOT been downloaded locally yet and cannot be recovered!",
+                n=len(undownloaded_names),
+            )
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(tr("Erase SD Data…"))
+        box.setText(msg)
+        btn_dl_only = None
+        if downloaded_names and undownloaded_names:
+            btn_dl_only = box.addButton(
+                tr("Erase Downloaded Only ({n})", n=len(downloaded_names)), QtWidgets.QMessageBox.AcceptRole,
+            )
+        btn_all = box.addButton(tr("Erase All ({n})", n=total_n), QtWidgets.QMessageBox.DestructiveRole)
+        btn_cancel = box.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_dl_only and btn_dl_only is not None:
+            targets = downloaded_names
+        elif clicked is btn_all:
+            targets = None
+        else:
+            return
+
         try:
-            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-            shutil.copy2(p, dst)
+            deleted, errs = erase_sd_recordings(s.mount_dir, filenames=targets)
         except Exception as ex:
-            QtWidgets.QMessageBox.critical(self, tr("Copy Failed"), str(ex))
+            QtWidgets.QMessageBox.critical(self, tr("Erase SD Data…"), str(ex))
             return
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        self.accept()
-        self._on_open_path(dst)
+        self._refresh()
+        if errs:
+            QtWidgets.QMessageBox.warning(
+                self, tr("Erase SD Data…"),
+                tr("Deleted {n} file(s), {e} error(s):\n{detail}", n=deleted, e=len(errs), detail="\n".join(errs[:5])),
+            )
+        else:
+            QtWidgets.QMessageBox.information(
+                self, tr("Erase SD Data…"), tr("Erased {n} recording(s) from SD card.", n=deleted),
+            )
+
+    def reject(self):
+        if self._dl_thread is not None and self._dl_thread.isRunning():
+            self._cancel_download()
+            self._dl_thread.wait(2000)
+        super().reject()
 
 
 class Worker(QtCore.QThread):

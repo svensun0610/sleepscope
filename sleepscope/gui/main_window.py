@@ -123,6 +123,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.study = {}
         self.patient = {}
         self.reference = None   # 用于一致性比较的另一份判读
+        self._pending_report = False
+        self._report_comments = ""
         load_custom_events()
 
         self.wave = WaveformView()
@@ -136,7 +138,12 @@ class MainWindow(QtWidgets.QMainWindow):
         split.setStretchFactor(1, 1)
         split.setCollapsible(0, True)
         split.setCollapsible(1, False)
-        split.setHandleWidth(4)
+        split.setHandleWidth(6)
+        split.setStyleSheet(
+            "QSplitter::handle:vertical{"
+            "background:#e3e7ee;border-top:1px solid #c2cad6;border-bottom:1px solid #c2cad6;}"
+            "QSplitter::handle:vertical:hover{background:#cfd7e6;}"
+        )
         self.split = split
         self.overview.hide()              # 没有数据时不显示总览，避免中间出现空白条
         self.setCentralWidget(split)
@@ -198,7 +205,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wave.cursorMoved.connect(lambda s: self.cursor_label.setText("  " + s + "  "))
         self.wave.showAllChannels.connect(lambda: self._setup_channels(list(self.rec.signals)[:24]) if self.rec else None)
         self.wave.ampRefToggled.connect(self._sync_amp_ref_action)
-        self.overview.jumpTo.connect(lambda t: self.wave.set_window(t - self.wave.win / 2))
+        self.overview.jumpTo.connect(lambda t: self.wave.set_window(t - self.wave._visible_secs() / 2))
         self.ev_table.installEventFilter(self)
         self.ev_table.itemSelectionChanged.connect(self._ev_row_selected)
         self.cursor_label = QtWidgets.QLabel()
@@ -372,17 +379,41 @@ class MainWindow(QtWidgets.QMainWindow):
             act.setChecked(code == get_language())
             act.triggered.connect(lambda _=False, c=code: self._on_set_language(c))
             group.addAction(act)
+        s.addSeparator()
+        s.addAction(tr("Download Folder…"), self._on_set_download_dir)
+        s.addAction(tr("Reset Download Folder"), self._on_reset_download_dir)
+
+    def _on_set_download_dir(self):
+        from ..io.sleepscreen_usb import get_download_dir, set_download_dir
+        cur = get_download_dir()
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, tr("Download Folder…"), cur if os.path.isdir(cur) else "")
+        if not d:
+            return
+        eff = set_download_dir(d)
+        self.status.showMessage(tr("Download folder updated: {path}", path=eff), 8000)
+
+    def _on_reset_download_dir(self):
+        from ..io.sleepscreen_usb import set_download_dir
+        eff = set_download_dir(None)
+        self.status.showMessage(tr("Download folder reset to default: {path}", path=eff), 8000)
 
     def _on_set_language(self, code):
-        from ..i18n import set_language, tr
+        from ..i18n import save_language, set_language, tr
         set_language(code)
+        try:
+            save_language(code)
+        except OSError:
+            pass
         QtWidgets.QMessageBox.information(self, tr("Language"),
                                            tr("Restart required for language change to fully apply to all text."))
 
     # ------------------------------------------------------------ 文件
     def open_file(self):
+        from ..io.sleepscreen_usb import get_download_dir
+        dl_dir = get_download_dir()
+        start_dir = dl_dir if os.path.isdir(dl_dir) else ""
         p, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "打开记录", "",
+            self, "打开记录", start_dir,
             "Sleep 记录 (*.ssr *.SSR *.edf *.EDF);;SleepScreen (*.ssr *.SSR);;EDF 文件 (*.edf *.EDF);;所有文件 (*)")
         if not p:
             return
@@ -408,7 +439,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     pass
         self.load_recording(rec)
 
-    def _open_ssr(self, path):
+    def _default_study_save_path(self, default_name: str) -> str:
+        if self.rec and self.rec.path:
+            d = os.path.dirname(self.rec.path)
+            if d and os.path.isdir(d):
+                return os.path.join(d, default_name)
+        return default_name
+
+    def _open_ssr(self, path, patient=None):
+        from ..io.sleepscreen_usb import load_study_patient
         from ..io.ssr import read_ssr
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -419,6 +458,13 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         self.load_recording(rec)
+        pat = dict(patient) if isinstance(patient, dict) else (load_study_patient(path) or {})
+        self.patient = pat
+        if pat:
+            self.result.metrics["patient"] = dict(pat)
+            tag = " ".join(x for x in (str(pat.get("id", "")).strip(), str(pat.get("name", "")).strip()) if x)
+            if tag:
+                self.setWindowTitle(f"SleepScope {__version__} — {os.path.basename(path)} [{tag}]")
         if rec.annotations:
             self.result.events = list(rec.annotations)
             self.wave.set_result(self.result)
@@ -562,13 +608,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, tr("Close Data"), tr("Scoring not saved yet. Close anyway?")) != QtWidgets.QMessageBox.Yes:
             return
         self.rec, self.result, self.reference = None, None, None
-        self.mapping, self.dirty = {}, False
+        self.mapping, self.dirty, self.patient = {}, False, {}
+        self._pending_report = False
+        self._report_comments = ""
         self.wave.rec = None
         self.wave.result = None
         self.wave.channels = []
         self.wave.glw.clear()
         self.wave.plots = []
         self.wave.page_badge.setText("")
+        self.wave.scroll.setRange(0, 0)
         self.overview.clear()
         self.overview.rec = None
         self._show_overview(False)
@@ -614,6 +663,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def load_recording(self, rec):
         self.rec = rec
+        self._pending_report = False
+        self._report_comments = ""
         self.mapping = auto_map(list(rec.signals))
         self.result = AnalysisResult(None, None, [], {}, {}, self.mapping, False)
         self._setup_channels()
@@ -627,8 +678,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _setup_channels(self, names=None):
         rev = {v: k for k, v in self.mapping.items()}
         if names is None:
-            mapped = [(self.mapping[r], r) for r in ROLE_ORDER if r in self.mapping]
-            others = [(n, "") for n in self.rec.signals if n not in rev]
+            hidden = set((getattr(self.rec, "ssr_meta", None) or {}).get("default_hidden_channels", ()))
+            mapped = [(self.mapping[r], r) for r in ROLE_ORDER if r in self.mapping and self.mapping[r] not in hidden]
+            others = [(n, "") for n in self.rec.signals if n not in rev and n not in hidden]
             chans = (mapped + others)[:16]
         else:
             chans = [(n, rev.get(n, "")) for n in names]
@@ -658,7 +710,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def save_scoring(self):
         if not self.result:
             return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存判读结果", "", "判读文件 (*.sscore.json)")
+        stem = os.path.splitext(os.path.basename(self.rec.path))[0] if (self.rec and self.rec.path) else "scoring"
+        default_p = self._default_study_save_path(f"{stem}.sscore.json")
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存判读结果", default_p, "判读文件 (*.sscore.json)")
         if p:
             save_scoring(p, self.result, self.rec.path)
             self.dirty = False
@@ -695,14 +749,19 @@ class MainWindow(QtWidgets.QMainWindow):
     def export_csv(self):
         if not self.result:
             return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出事件", "events.csv", "CSV (*.csv)")
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "导出事件", self._default_study_save_path("events.csv"), "CSV (*.csv)",
+        )
         if p:
             export_events_csv(p, self.result.events)
 
     def export_edf(self):
         if not self.rec:
             return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "导出 EDF", "recording.edf", "EDF (*.edf)")
+        stem = os.path.splitext(os.path.basename(self.rec.path))[0] if self.rec.path else "recording"
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "导出 EDF", self._default_study_save_path(f"{stem}.edf"), "EDF (*.edf)",
+        )
         if p:
             try:
                 write_edf(p, self.rec)
@@ -718,6 +777,7 @@ class MainWindow(QtWidgets.QMainWindow):
         has_annot = any(e.type.lower().startswith("sleep stage") for e in self.rec.annotations)
         dlg = AnalysisDialog(self, has_annot)
         if not dlg.exec():
+            self._pending_report = False
             return
         self.rule = dlg.rule.currentData()
         self.progress.show()
@@ -746,15 +806,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.worker = Worker(basic_analyze, self.rec, self.mapping)
                 self.worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
                 self.worker.done.connect(self._analysis_done)
-                self.worker.failed.connect(lambda m: (self.progress.hide(),
-                                                       QtWidgets.QMessageBox.critical(self, tr("Basic Analysis Failed"), m)))
+                self.worker.failed.connect(lambda m: (
+                    setattr(self, "_pending_report", False),
+                    self.progress.hide(),
+                    QtWidgets.QMessageBox.critical(self, tr("Basic Analysis Failed"), m),
+                ))
                 self.worker.start()
+            else:
+                self._pending_report = False
             return
+        self._pending_report = False
         QtWidgets.QMessageBox.critical(self, tr("Analysis Failed"), msg)
 
     def _analysis_done(self, res):
         self.progress.hide()
         self.result = res
+        if self.patient:
+            self.result.metrics["patient"] = dict(self.patient)
         self.mapping = res.mapping
         self.wave.set_result(res)
         self.overview.set_data(self.rec, res)
@@ -766,6 +834,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     "ahi": m.get("ahi"), "odi": m.get("odi"), "spo2_min": m.get("spo2_min")})
         except Exception:
             pass
+        if self._pending_report:
+            self._pending_report = False
+            QtCore.QTimer.singleShot(0, self.make_report)
         self.status.showMessage(f"分析完成：AHI {m.get('ahi', 0):.1f} ({m.get('severity', '')})，"
                                 f"ODI {m.get('odi', 0):.1f}，事件 {len(res.events)} 个", 15000)
 
@@ -814,7 +885,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if dlg.exec():
             self.patient = dlg.info()
             if self.result:
-                self.result.metrics["patient"] = self.patient
+                self.result.metrics["patient"] = dict(self.patient)
+            if self.rec and self.rec.path and self.rec.path.lower().endswith(".ssr"):
+                from ..io.sleepscreen_usb import get_download_dir, save_study_meta, study_patient_path
+                dl_root = os.path.abspath(get_download_dir())
+                rec_abs = os.path.abspath(self.rec.path)
+                if os.path.isfile(study_patient_path(rec_abs)) or rec_abs.startswith(dl_root + os.sep):
+                    try:
+                        save_study_meta(rec_abs, self.patient)
+                    except OSError:
+                        pass
+                tag = " ".join(x for x in (str(self.patient.get("id", "")).strip(),
+                                           str(self.patient.get("name", "")).strip()) if x)
+                if tag:
+                    self.setWindowTitle(f"SleepScope {__version__} — {os.path.basename(self.rec.path)} [{tag}]")
 
     def show_db(self):
         d = DatabaseDialog(self)
@@ -827,6 +911,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if not os.path.exists(p):
             QtWidgets.QMessageBox.warning(self, tr("Open Recording"), tr("Path does not exist; it may have been moved or deleted"))
+            return
+        from ..io.ssr import is_ssr_file
+        if p.lower().endswith(".ssr") or is_ssr_file(p):
+            self._open_ssr(p)
             return
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -918,25 +1006,73 @@ class MainWindow(QtWidgets.QMainWindow):
         InterScorerDialog(res, self).exec()
 
     def make_report(self):
-        if not self.result or not self.result.metrics:
-            QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please run auto analysis first"))
+        if not self.rec:
+            QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please open a recording first"))
             return
-        dlg = ReportDialog(self)
+        if self.result is None:
+            self.result = AnalysisResult(None, None, [], {}, {}, self.mapping, False)
+        has_data = bool(self.result.metrics or self.result.hypnogram is not None or self.result.events)
+        if not has_data:
+            resp = QtWidgets.QMessageBox.question(
+                self, tr("Generate Report"),
+                tr("No analysis results yet. Run Auto Analyze now and open the report automatically?"),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            )
+            if resp == QtWidgets.QMessageBox.Yes:
+                self._pending_report = True
+                self.run_analysis()
+            return
+        try:
+            recompute_metrics(self.rec, self.result, self.rule)
+            self._fill_metrics()
+        except Exception:
+            pass
+        if self.patient:
+            self.result.metrics["patient"] = dict(self.patient)
+
+        from ..io.sleepscreen_usb import get_download_dir
+        from ..report import (
+            build_report,
+            get_report_prefs,
+            next_report_path,
+            set_report_prefs,
+            suggest_report_template,
+        )
+
+        default_tpl = suggest_report_template(self.rec, self.result, self.mapping, self.study)
+        prefs = get_report_prefs()
+        preview_path = next_report_path(self.rec.path, fallback_dir=get_download_dir())
+        dlg = ReportDialog(
+            self,
+            default_template=default_tpl,
+            clinic=prefs["clinic"],
+            doctor=prefs["doctor"],
+            comments=self._report_comments,
+            save_preview=preview_path,
+        )
         if not dlg.exec():
             return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存报告", "sleep_report.pdf", "PDF (*.pdf)")
-        if not p:
-            return
-        from ..report import build_report
+        clinic = dlg.clinic.text().strip() or tr("Sleep Center")
+        doctor = dlg.doctor.text().strip()
+        comments = dlg.comments.toPlainText()
+        tpl = dlg.selected_template()
+        self._report_comments = comments
+        try:
+            set_report_prefs(clinic, doctor)
+        except OSError:
+            pass
+
+        out_path = next_report_path(self.rec.path, fallback_dir=get_download_dir())
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-            build_report(p, self.rec, self.result, dlg.clinic.text(), dlg.doctor.text(), dlg.comments.toPlainText())
+            build_report(out_path, self.rec, self.result, clinic, doctor, comments, template=tpl)
         except Exception as ex:
             QtWidgets.QMessageBox.critical(self, tr("Report Failed"), str(ex))
             return
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(p))
+        self.status.showMessage(tr("Report saved: {path}", path=out_path), 10000)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(out_path))
 
     # ------------------------------------------------------------ 刷新
     def _sync_scale(self, s):
@@ -952,7 +1088,7 @@ class MainWindow(QtWidgets.QMainWindow):
         w = WINDOWS[i] or self.rec.duration
         if abs(self.wave.win - w) < 1e-6:
             return
-        center = self.wave.t0 + self.wave.win / 2
+        center = self.wave.t0 + self.wave._visible_secs() / 2
         self.wave.set_window((center // w) * w if WINDOWS[i] else 0, w)
         self.wave.setFocus()
 
@@ -998,8 +1134,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.amp_ref_action.setChecked(on)
         self.amp_ref_action.blockSignals(False)
 
-    def _on_window(self, t0, win):
-        self.overview.set_cursor(t0, win)
+    def _on_window(self, t0, disp_win):
+        self.overview.set_cursor(t0, disp_win)
         n_frames = getattr(self.wave, "n_frames", 1)
         cur_frame = getattr(self.wave, "cur_frame_no", 1)
         self.page_spin.blockSignals(True)
@@ -1007,15 +1143,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.page_spin.setValue(cur_frame)
         self.page_spin.blockSignals(False)
         self.page_total.setText(f" / {n_frames} 帧")
-        self._sync_scale(win)
+        self._sync_scale(self.wave.win)
         k = int(t0 // EPOCH)
         st = ""
         if self.result and self.result.hypnogram is not None and k < len(self.result.hypnogram):
             st = stage_name(int(self.result.hypnogram[k]))
         n = self.rec.n_epochs if self.rec else 0
-        span = WIN_LABEL.get(int(win), "全部" if self.rec and win >= self.rec.duration else f"{win:.0f} 秒")
+        if self.rec and self.wave.win >= self.rec.duration - 1e-6:
+            span = "全部"
+        elif abs(disp_win - self.wave.win) < 0.25:
+            span = WIN_LABEL.get(int(round(self.wave.win)), f"{disp_win:.0f} 秒")
+        elif disp_win < 60:
+            span = f"{disp_win:.1f} 秒"
+        else:
+            span = f"{disp_win / 60:.1f} 分"
         self.pos_label.setText(f"  第 {cur_frame}/{n_frames} 帧 ({span}/屏)  帧 {k + 1}/{n}  "
-                               f"{fmt_hms(t0)}–{fmt_hms(t0 + win)}  分期: {st}  ")
+                               f"{fmt_hms(t0)}–{fmt_hms(t0 + disp_win)}  分期: {st}  ")
 
     def _refresh_all(self):
         self._fill_events()
