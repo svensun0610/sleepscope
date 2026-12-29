@@ -813,6 +813,30 @@ def build_report(path, rec, result, clinic=None, doctor="", comments="", templat
             (0.26, 0.34, 0.20, 0.20),
             right_cols=(2,),
         ))
+        rel = m.get("reliability_detail")
+        if not isinstance(rel, dict):
+            from ..analysis.reliability import assess_reliability
+            rel = assess_reliability(rec, result, mapping)
+        if isinstance(rel, dict):
+            lvl_map = {"high": tr("High"), "medium": tr("Moderate"), "low": tr("Low")}
+            lvl_txt = lvl_map.get(rel.get("level", ""), "—")
+            ov_txt = (
+                f"{_f(rel.get('overlap_h'), 2, ' h')} ({_f(rel.get('overlap_pct'), 1, '%')})"
+                if rel.get("overlap_pct") is not None else "—"
+            )
+            reasons = rel.get("reasons") or []
+            note_txt = "；".join(reasons) if reasons else str(rel.get("advice", ""))
+            blk.append(Spacer(1, 3.5))
+            blk.append(kv_table([
+                [
+                    tr("Scoring Confidence"), f"{rel.get('score', '—')} / 100 ({lvl_txt})",
+                    tr("Airflow & SpO2 Overlap"), ov_txt,
+                ],
+                [
+                    tr("QC Notes"), note_txt or "—",
+                    tr("Recommendation"), str(rel.get("advice", "—")),
+                ],
+            ], (0.20, 0.30, 0.20, 0.30)))
         story.append(KeepTogether(blk))
         sec += 1
 

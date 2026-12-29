@@ -30,7 +30,7 @@ METRIC_ROWS = [
     ("tst_min", "总睡眠时间 (min)"), ("sleep_efficiency", "睡眠效率 (%)"),
     ("sleep_latency_min", "入睡潜伏期 (min)"), ("rem_latency_min", "REM 潜伏期 (min)"),
     ("waso_min", "WASO (min)"), ("n1_pct", "N1 (%)"), ("n2_pct", "N2 (%)"), ("n3_pct", "N3 (%)"),
-    ("rem_pct", "REM (%)"), ("ahi", "AHI (次/h)"), ("severity", "严重程度"), ("oai", "阻塞性暂停指数"),
+    ("rem_pct", "REM (%)"), ("ahi", "AHI (次/h)"), ("severity", "严重程度"), ("reliability", "评分可信度"), ("oai", "阻塞性暂停指数"),
     ("cai", "中枢性暂停指数"), ("mai", "混合性暂停指数"), ("hi", "低通气指数"), ("rdi", "RDI"),
     ("ahi_rem", "REM AHI"), ("ahi_nrem", "NREM AHI"), ("odi", "ODI (次/h)"),
     ("spo2_mean", "平均 SpO2 (%)"), ("spo2_min", "最低 SpO2 (%)"), ("t90_min", "T90 (min)"),
@@ -63,7 +63,7 @@ EVENT_CATS = [
 METRIC_ABBR = {lab: (ab, lab) for lab, ab in [
     ("总睡眠时间 (min)", "TST"), ("睡眠效率 (%)", "SE %"), ("入睡潜伏期 (min)", "SL"), ("REM 潜伏期 (min)", "REM-L"),
     ("WASO (min)", "WASO"), ("N1 (%)", "N1 %"), ("N2 (%)", "N2 %"), ("N3 (%)", "N3 %"), ("REM (%)", "REM %"),
-    ("AHI (次/h)", "AHI"), ("严重程度", "Sev."), ("阻塞性暂停指数", "OAI"), ("中枢性暂停指数", "CAI"),
+    ("AHI (次/h)", "AHI"), ("严重程度", "Sev."), ("评分可信度", "Rel."), ("阻塞性暂停指数", "OAI"), ("中枢性暂停指数", "CAI"),
     ("混合性暂停指数", "MAI"), ("低通气指数", "HI"), ("RDI", "RDI"), ("REM AHI", "AHI-R"), ("NREM AHI", "AHI-NR"),
     ("ODI (次/h)", "ODI"), ("平均 SpO2 (%)", "SpO2 avg"), ("最低 SpO2 (%)", "SpO2 min"), ("T90 (min)", "T90"),
     ("缺氧负荷 (%·min/h)", "HB"), ("觉醒指数", "ArI"), ("PLM 指数", "PLMI"), ("鼾声指数", "SnI"),
@@ -92,6 +92,90 @@ def _compact_table(t):
     t.setShowGrid(False)
     t.setAlternatingRowColors(True)
     t.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+
+
+class _ReliabilityBanner(QtWidgets.QFrame):
+    """自动评分可信度提示条（绿/橙/红三色，可关闭，含快捷生成报告按钮）。"""
+
+    reportRequested = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ReliabilityBanner")
+        self.setFixedHeight(36)
+        self._dismissed = False
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(10, 2, 8, 2)
+        lay.setSpacing(8)
+        self.lbl_score = QtWidgets.QLabel()
+        self.lbl_score.setStyleSheet("font-weight:700;font-size:11pt;color:#fff;")
+        self.lbl_msg = QtWidgets.QLabel()
+        self.lbl_msg.setStyleSheet("font-size:8.5pt;color:#fff;")
+        self.lbl_msg.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.btn_report = QtWidgets.QPushButton(tr("Generate Report"))
+        self.btn_report.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_report.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.22);border:1px solid rgba(255,255,255,0.8);"
+            "color:#fff;border-radius:3px;padding:2px 10px;font-size:8.5pt;}"
+            "QPushButton:hover{background:rgba(255,255,255,0.38);}"
+        )
+        self.btn_report.clicked.connect(self.reportRequested.emit)
+        btn_close = QtWidgets.QToolButton()
+        btn_close.setText("✕")
+        btn_close.setAutoRaise(True)
+        btn_close.setStyleSheet("QToolButton{color:#fff;font-weight:700;padding:0 4px;}")
+        btn_close.clicked.connect(self._dismiss)
+        lay.addWidget(self.lbl_score)
+        lay.addWidget(self.lbl_msg, 1)
+        lay.addWidget(self.btn_report)
+        lay.addWidget(btn_close)
+        self.hide()
+
+    def _dismiss(self):
+        self._dismissed = True
+        self.hide()
+
+    def reset(self):
+        self._dismissed = False
+        self.hide()
+
+    def show_detail(self, detail: dict | None, *, force: bool = False):
+        if not detail:
+            self.hide()
+            return
+        if self._dismissed and not force:
+            return
+        if force:
+            self._dismissed = False
+        score = int(detail.get("score", 0))
+        level = detail.get("level", "high")
+        if level == "high":
+            bg = "#1e7e46"
+            tag = tr("High")
+        elif level == "medium":
+            bg = "#c96f14"
+            tag = tr("Moderate")
+        else:
+            bg = "#b42318"
+            tag = tr("Low")
+        self.setStyleSheet(f"QFrame#ReliabilityBanner{{background:{bg};border-bottom:1px solid rgba(0,0,0,0.15);}}")
+        self.lbl_score.setText(f"{tr('QC')} {score}")
+        parts = [f"[{tag}]", tr("{h:.1f}h valid", h=float(detail.get("analysis_h", 0.0)))]
+        if detail.get("overlap_pct") is not None:
+            parts.append(tr("Flow∩SpO2 {p:.0f}%", p=float(detail["overlap_pct"])))
+        reasons = detail.get("reasons") or []
+        if reasons:
+            shown = " · ".join(reasons[:2])
+            if len(reasons) > 2:
+                shown += f" (+{len(reasons) - 2})"
+            parts.append(shown)
+        else:
+            parts.append(detail.get("advice", ""))
+        self.lbl_msg.setText("  |  ".join(p for p in parts if p))
+        self.setToolTip(
+            detail.get("advice", "") + ("\n" + "\n".join(f"• {r}" for r in reasons) if reasons else "")
+        )
+        self.show()
 
 
 class _DeviceProbeThread(QtCore.QThread):
@@ -147,7 +231,15 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.split = split
         self.overview.hide()              # 没有数据时不显示总览，避免中间出现空白条
-        self.setCentralWidget(split)
+        self.rel_banner = _ReliabilityBanner()
+        self.rel_banner.reportRequested.connect(self.make_report)
+        center = QtWidgets.QWidget()
+        center_lay = QtWidgets.QVBoxLayout(center)
+        center_lay.setContentsMargins(0, 0, 0, 0)
+        center_lay.setSpacing(0)
+        center_lay.addWidget(self.rel_banner)
+        center_lay.addWidget(split, 1)
+        self.setCentralWidget(center)
 
         # 右侧：事件列表 + 指标
         self.ev_table = QtWidgets.QTableWidget(0, 3)
@@ -710,6 +802,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wave.scroll.setRange(0, 0)
         self.overview.clear()
         self.overview.rec = None
+        self.rel_banner.reset()
         self._show_overview(False)
         self.ev_table.setRowCount(0)
         self.metric_table.setRowCount(0)
@@ -745,9 +838,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if spo2_sig is not None:
             trends["SpO2"] = (np.arange(len(spo2_sig.data)) / spo2_sig.fs, np.asarray(spo2_sig.data, float))
         res = AnalysisResult(hyp, None, list(truth), trends, metrics, mapping, True)
+        from ..analysis.pipeline import apply_exclusions
+        apply_exclusions(rec, res)
         self.result = res
         self.wave.set_result(res)
         self.overview.set_data(self.rec, res)
+        self.rel_banner.show_detail(res.metrics.get("reliability_detail"), force=True)
         self._refresh_all()
         self.status.showMessage(f"{tr('Demo Data')} loaded (with ground‑truth events/staging), AHI {metrics.get('ahi', 0):.1f}", 8000)
 
@@ -785,6 +881,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result = AnalysisResult(None, None, [], {}, {}, self.mapping, False)
         self._setup_channels()
         self.overview.set_data(rec, self.result)
+        self.rel_banner.reset()
         self._show_overview(True)
         self._refresh_all()
         name = os.path.basename(rec.path) if rec.path else tr("Demo Data")
@@ -954,6 +1051,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.overview.set_data(self.rec, res)
         self._refresh_all()
         m = res.metrics
+        self.rel_banner.show_detail(m.get("reliability_detail"), force=True)
         self._record_current_in_history(m)
         if self._pending_report:
             self._pending_report = False
@@ -969,6 +1067,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 tw.refresh(self.result)
             self.wave.set_result(self.result)
             self.overview.set_data(self.rec, self.result)
+            if self.result.metrics.get("reliability_detail"):
+                self.rel_banner.show_detail(self.result.metrics.get("reliability_detail"), force=False)
             self._refresh_all()
 
     def _on_edited(self):

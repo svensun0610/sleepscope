@@ -556,4 +556,9 @@ def apply_exclusions(rec, result, rule=None):
     met["artifact_min"] = float(sum(e.duration for e in result.events if e.type == "Artifact") / 60)
     met["index_hours"] = float(tst_h)
     result.metrics = met
+    from .reliability import assess_reliability
+    rel = assess_reliability(rec, result, getattr(result, "mapping", None), g_mask=g, per_masks=per)
+    met["reliability"] = rel["score"]
+    met["reliability_detail"] = rel
+    result.metrics = met
     return met
