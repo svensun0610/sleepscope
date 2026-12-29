@@ -232,9 +232,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ UI
     def _build_toolbar(self):
         tb = self.addToolBar(tr("Main Toolbar"))
-        tb.addAction(tr("Open"), self.open_file)
+        tb.addAction(tr("Open"), self.show_db)
         tb.addAction(tr("Open External Device Data…"), self.open_external_device)
-        tb.addAction(tr("Demo Data"), self.open_demo)
         tb.addSeparator()
         tb.addAction(tr("Auto Analyze"), self.run_analysis)
         tb.addAction(tr("Generate Report"), self.make_report)
@@ -304,7 +303,8 @@ class MainWindow(QtWidgets.QMainWindow):
         mb.setCornerWidget(btn, QtCore.Qt.TopRightCorner)
         self.close_data_btn = btn
         f = mb.addMenu(tr("File"))
-        f.addAction(tr("Open EDF…"), self.open_file, QtGui.QKeySequence.Open)
+        f.addAction(tr("Open…"), self.show_db, QtGui.QKeySequence.Open)
+        f.addAction(tr("Browse Local File…"), self.open_file)
         f.addAction(tr("Open External Device Data…"), self.open_external_device)
         f.addAction(tr("SleepScreen V1 Device…"), self.open_sleepscreen_device)
         f.addAction(tr("Open Demo Data"), self.open_demo)
@@ -472,6 +472,7 @@ class MainWindow(QtWidgets.QMainWindow):
         calibrated = False
         if pat.get("start_time_override"):
             calibrated = self._apply_start_time_override(pat.get("start_time_override"))
+        self._record_current_in_history()
         if rec.annotations:
             self.result.events = list(rec.annotations)
             self.wave.set_result(self.result)
@@ -750,6 +751,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_all()
         self.status.showMessage(f"{tr('Demo Data')} loaded (with ground‑truth events/staging), AHI {metrics.get('ahi', 0):.1f}", 8000)
 
+    def _record_current_in_history(self, metrics: dict | None = None):
+        if self.rec is None or not self.rec.path or self.rec.path == "demo":
+            return
+        m = metrics or {}
+        pat = self.patient or {}
+        entry = {
+            "path": self.rec.path,
+            "date": self.rec.start_time.strftime("%Y-%m-%d %H:%M:%S") if self.rec.start_time else "",
+            "name": pat.get("name", self.rec.patient),
+            "id": pat.get("id", ""),
+            "sex": pat.get("sex", ""),
+            "age": pat.get("age", ""),
+            "diagnosis": pat.get("diagnosis", ""),
+        }
+        if "ahi" in m:
+            entry["ahi"] = m.get("ahi")
+        if "odi" in m:
+            entry["odi"] = m.get("odi")
+        if "spo2_min" in m:
+            entry["spo2_min"] = m.get("spo2_min")
+        try:
+            db_add(entry)
+        except Exception:
+            pass
+
     def load_recording(self, rec):
         rec._orig_start_time = rec.start_time
         self.rec = rec
@@ -763,6 +789,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_all()
         name = os.path.basename(rec.path) if rec.path else tr("Demo Data")
         self.setWindowTitle(f"SleepScope {__version__} — {name}")
+        self._record_current_in_history()
         self.status.showMessage(f"已加载 {len(rec.signals)} 个通道，时长 {fmt_hms(rec.duration)}。按 F5 自动分析。", 10000)
 
     def _setup_channels(self, names=None):
@@ -927,12 +954,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.overview.set_data(self.rec, res)
         self._refresh_all()
         m = res.metrics
-        try:
-            db_add({"path": self.rec.path or "demo", "date": self.rec.start_time.strftime("%Y-%m-%d") if self.rec.start_time else "",
-                    "name": self.patient.get("name", self.rec.patient), "id": self.patient.get("id", ""),
-                    "ahi": m.get("ahi"), "odi": m.get("odi"), "spo2_min": m.get("spo2_min")})
-        except Exception:
-            pass
+        self._record_current_in_history(m)
         if self._pending_report:
             self._pending_report = False
             QtCore.QTimer.singleShot(0, self.make_report)
@@ -1022,9 +1044,15 @@ class MainWindow(QtWidgets.QMainWindow):
                                            str(self.patient.get("name", "")).strip()) if x)
                 if tag:
                     self.setWindowTitle(f"SleepScope {__version__} — {os.path.basename(self.rec.path)} [{tag}]")
+            self._record_current_in_history(self.result.metrics if self.result else None)
 
     def show_db(self):
-        d = DatabaseDialog(self)
+        d = DatabaseDialog(
+            self,
+            active_path=self.rec.path if self.rec else "",
+            on_browse_file=self.open_file,
+            on_open_external=self.open_external_device,
+        )
         d.openPath.connect(self._open_db_path)
         d.exec()
 
