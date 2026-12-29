@@ -214,8 +214,21 @@ def write_edf(path: str, rec: Recording, record_duration: float = 1.0, annotatio
     if use_annot:
         tal = _tal_bytes(annotations, nrec, record_duration, ann_n * 2)
         blocks.append(np.frombuffer(b"".join(tal), "<i2").reshape(nrec, ann_n))
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(hdr.encode("latin-1"))
-        for k in range(0, nrec, 600):     # 分批写，避免整夜大数组占内存
-            np.hstack([bk[k:k + 600] for bk in blocks]).astype("<i2").tofile(f)
+    out_path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = out_path + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(hdr.encode("latin-1"))
+            for k in range(0, nrec, 600):     # 分批写，避免整夜大数组占内存
+                np.hstack([bk[k:k + 600] for bk in blocks]).astype("<i2").tofile(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise

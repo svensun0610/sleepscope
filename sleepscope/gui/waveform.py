@@ -277,6 +277,15 @@ class WaveformView(QtWidgets.QWidget):
         self.result = result
         self.refresh()
 
+    def set_start_time(self, start_time):
+        """动态更新底部时间轴起点（用于人工校准挂钟时间），保持当前视图与增益不变。"""
+        if self.shared_plot is not None:
+            ax = self.shared_plot.getAxis("bottom")
+            if ax is not None:
+                ax.start_time = start_time
+                ax.update()
+        self.refresh()
+
     def _filtered(self, name, role):
         ov = self.chan_filters.get(name)
         key = (name, self.filter_on, ov["lo"] if ov else None, ov["hi"] if ov else None, ov["notch"] if ov else None)

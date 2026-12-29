@@ -514,6 +514,24 @@ def load_study_patient(ssr_path: str) -> Optional[dict]:
     return dict(meta)
 
 
+def parse_start_time_override(value: Optional[str]) -> Optional[dt.datetime]:
+    """解析用户手动校准的记录开始时间字符串；无效或为空时返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return dt.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    try:
+        return dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def save_study_meta(ssr_path: str, patient: dict, source: Optional[dict] = None) -> str:
     """原子保存研究目录下的 `patient.json`，保留已有 `source` 元数据。"""
     p = study_patient_path(ssr_path)
@@ -530,9 +548,19 @@ def save_study_meta(ssr_path: str, patient: dict, source: Optional[dict] = None)
         "source": merged_source,
     }
     tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return p
 
 
@@ -666,6 +694,8 @@ def download_ssr_to_study(
                 copied += len(buf)
                 if progress_cb is not None:
                     progress_cb(copied, total)
+            fd.flush()
+            os.fsync(fd.fileno())
         try:
             shutil.copystat(src_path, part)
         except OSError:

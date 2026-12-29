@@ -387,3 +387,23 @@ def test_compumedics_detection_and_parse(tmp_path):
     assert art.channel == "spo2"
 
     assert analysis_periods(rec.annotations, rec.duration) == [(30.0, 180.0)]
+
+
+def test_philips_unknown_event_type_logged(tmp_path, caplog):
+    import logging
+
+    _make_edf(tmp_path / "study.edf", dt.datetime(2026, 1, 10, 22, 0, 0), duration_s=120)
+    raw_rml = _sample_philips_rml(use_user_staging=True)
+    target = '<Event Family="Equipment" Type="Gain" Start="10" Duration="0"/>'
+    assert target in raw_rml
+    rml = raw_rml.replace(
+        target,
+        '<Event Family="Equipment" Type="FutureVendorEventX" Start="10" Duration="2"/>',
+    )
+    (tmp_path / "study.rml").write_text(rml, encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="sleepscope.io.philips"):
+        rec = read_philips(str(tmp_path))
+
+    assert not any(e.info.get("philips_type") == "FutureVendorEventX" for e in rec.annotations)
+    assert "FutureVendorEventX" in caplog.text

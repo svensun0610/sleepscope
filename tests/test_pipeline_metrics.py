@@ -97,3 +97,39 @@ def test_lights_off_on_analysis_periods_and_exclusions():
     assert e_after.info.get("excluded") is True
     assert "excluded" not in e_seg1.info
     assert "excluded" not in e_seg2.info
+
+
+def test_backend_missing_degrades_to_basic_analyze(monkeypatch):
+    """未安装 sleepscope_algo 时 load_backend 抛 BackendNotAvailable，basic_analyze 仍可正常运行。"""
+    import importlib
+
+    from sleepscope.analysis import backend
+    from sleepscope.analysis.pipeline import basic_analyze
+    from sleepscope.model import AnalysisResult, Recording, Signal
+
+    monkeypatch.setattr(backend, "_cache", {})
+
+    def _raise_import(name, *args, **kwargs):
+        if name == "sleepscope_algo":
+            raise ImportError("mock missing plugin")
+        return real_import(name, *args, **kwargs)
+
+    real_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", _raise_import)
+
+    assert backend.is_available() is False
+    with pytest.raises(backend.BackendNotAvailable):
+        backend.load_backend()
+
+    rec = Recording(
+        signals={
+            "SpO2": Signal("SpO2", np.full(120, 96.0), 1.0, "%"),
+            "Pulse": Signal("Pulse", np.full(120, 68.0), 1.0, "bpm"),
+        },
+        start_time=None,
+        path="fallback.edf",
+    )
+    res = basic_analyze(rec)
+    assert isinstance(res, AnalysisResult)
+    assert res.metrics.get("analysis_mode") == "basic"
+    assert res.metrics.get("spo2_mean") == pytest.approx(96.0)

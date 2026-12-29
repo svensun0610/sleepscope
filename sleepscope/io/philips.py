@@ -9,6 +9,7 @@ Respironics, Inc. 的商标。本模块是独立实现的第三方数据互通�
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import re
 from typing import Optional
@@ -19,6 +20,8 @@ import numpy as np
 from ..channels import auto_map
 from ..model import EPOCH, Event, Recording, Signal
 from .edf import read_edf
+
+_log = logging.getLogger(__name__)
 
 # 官方 EventTypes.xsd 事件类型 → SleepScope 事件类型（None 表示技术性标记，跳过）
 EVENT_MAP = {
@@ -457,6 +460,7 @@ def _parse_events(
     sd = _child(root, "ScoringData")
     evs_el = _child(sd, "Events")
     events: list[Event] = []
+    unknown_types: set[str] = set()
     for ev_el in _children(evs_el, "Event"):
         validation = ev_el.attrib.get("Validation", "").strip().lower()
         if validation in ("rejected", "deleted"):
@@ -464,6 +468,8 @@ def _parse_events(
         p_type = ev_el.attrib.get("Type", "").strip()
         p_family = ev_el.attrib.get("Family", "").strip()
         if p_type not in EVENT_MAP:
+            if p_type:
+                unknown_types.add(p_type)
             continue
         mapped = EVENT_MAP[p_type]
         if mapped is None:
@@ -514,6 +520,9 @@ def _parse_events(
                     ch = channel_labels[idx]
 
         events.append(Event(mapped, float(start), float(dur), ch, info))
+    if unknown_types:
+        _log.info("Skipped %d unmapped Philips RML event type(s): %s",
+                  len(unknown_types), ", ".join(sorted(unknown_types)))
     return events
 
 

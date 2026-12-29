@@ -1,6 +1,8 @@
 """完整分析流程与睡眠指标计算。"""
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 
 from ..channels import auto_map
@@ -8,6 +10,8 @@ from ..i18n import tr
 from ..io.edf import hypnogram_from_annotations
 from ..model import APNEA_TYPES, EPOCH, N1, N2, N3, POSITIONS, REM, W, AnalysisResult
 from .backend import BackendNotAvailable, load_backend
+
+_log = logging.getLogger(__name__)
 
 # 具体判读算法通过可选扩展分析插件（如 sleepscope_algo）实现，这里只按接口取用。
 # 延迟到真正调用 analyze() 时才加载（见下），这样插件未安装时模块本身仍可正常导入，
@@ -145,6 +149,7 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
             hyp, proba, method = st.stage(rec, mapping, model_path, method=staging)
             metrics["staging_method"] = method
         except Exception as ex:  # noqa
+            _log.warning("Auto staging failed: %s", ex)
             metrics["staging_error"] = str(ex)
     if hyp is not None:
         metrics["staging_method"] = metrics.get("staging_method", "annotation")
@@ -208,6 +213,7 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
                     np.asarray(S("flow").data, float), block_resample(th.data, th.fs, fs_f),
                     block_resample(ab.data, ab.fs, fs_f), fs_f, resp, prof)
             except Exception as ex:  # noqa
+                _log.warning("Respiratory event classification failed: %s", ex)
                 metrics["classifier_error"] = str(ex)
         events += resp
         trends["呼吸频率"] = rtr["resp_rate"]
@@ -259,8 +265,8 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
         if "_flow_ratio" in trends:
             pb, _ = adv.periodic_breathing(trends["_flow_ratio"][1])
             events += pb
-    except Exception:
-        pass
+    except Exception as ex:
+        _log.warning("Cheyne-Stokes / periodic breathing analysis failed: %s", ex)
     if S("etco2") is not None:
         hv, co2_tr, stt = adv.detect_hypoventilation(S("etco2"), hyp)
         events += hv
@@ -301,8 +307,8 @@ def analyze(rec, mapping=None, rule="3A", use_annot_hyp=True, model_path=None, p
     if S("eeg") is not None and hyp is not None:
         try:
             metrics.update(adv.cap_analysis(S("eeg"), hyp))
-        except Exception:
-            pass
+        except Exception as ex:
+            _log.warning("CAP analysis failed: %s", ex)
     if pos_code is not None:
         events += adv.position_changes(tp, pos_code)
     if hyp is not None and not markers and not any(e.type.lower().startswith("lights") for e in rec.annotations):

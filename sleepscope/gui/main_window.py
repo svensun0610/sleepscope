@@ -125,6 +125,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reference = None   # 用于一致性比较的另一份判读
         self._pending_report = False
         self._report_comments = ""
+        self.worker = None
         load_custom_events()
 
         self.wave = WaveformView()
@@ -468,6 +469,9 @@ class MainWindow(QtWidgets.QMainWindow):
             tag = " ".join(x for x in (str(pat.get("id", "")).strip(), str(pat.get("name", "")).strip()) if x)
             if tag:
                 self.setWindowTitle(f"SleepScope {__version__} — {os.path.basename(path)} [{tag}]")
+        calibrated = False
+        if pat.get("start_time_override"):
+            calibrated = self._apply_start_time_override(pat.get("start_time_override"))
         if rec.annotations:
             self.result.events = list(rec.annotations)
             self.wave.set_result(self.result)
@@ -476,7 +480,9 @@ class MainWindow(QtWidgets.QMainWindow):
         meta = getattr(rec, "ssr_meta", {}) or {}
         present = meta.get("present_channels", [])
         notes = [f"{len(present)}/{len(rec.signals)} 通道有信号", fmt_hms(rec.duration)]
-        if not meta.get("time_valid", True):
+        if calibrated:
+            notes.append(tr("start time calibrated"))
+        elif not meta.get("time_valid", True):
             notes.append(tr("RTC unsynced"))
         if not meta.get("has_footer", True):
             notes.append(tr("recovered without footer"))
@@ -491,6 +497,17 @@ class MainWindow(QtWidgets.QMainWindow):
                        d=rec.duration))
         self.status.showMessage("SleepScreen .ssr: " + " · ".join(notes), 12000)
 
+    def _on_dev_worker_finished(self, worker):
+        self._dev_probe_busy = False
+        if self._dev_worker is worker:
+            self._dev_worker = None
+        worker.deleteLater()
+
+    def _on_analysis_worker_finished(self, worker):
+        if self.worker is worker:
+            self.worker = None
+        worker.deleteLater()
+
     def _poll_sleepscreen_device(self):
         if self._dev_probe_busy:
             return
@@ -498,7 +515,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hint = self._dev_snapshot.port if self._dev_snapshot else None
         worker = _DeviceProbeThread(port_hint=hint, parent=self)
         worker.probed.connect(self._on_sleepscreen_probed)
-        worker.finished.connect(lambda: setattr(self, "_dev_probe_busy", False))
+        worker.finished.connect(lambda w=worker: self._on_dev_worker_finished(w))
         self._dev_worker = worker
         worker.start()
 
@@ -734,6 +751,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.showMessage(f"{tr('Demo Data')} loaded (with ground‑truth events/staging), AHI {metrics.get('ahi', 0):.1f}", 8000)
 
     def load_recording(self, rec):
+        rec._orig_start_time = rec.start_time
         self.rec = rec
         self._pending_report = False
         self._report_comments = ""
@@ -846,6 +864,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.rec:
             QtWidgets.QMessageBox.information(self, tr("Notice"), tr("Please open a recording first"))
             return
+        if self.worker is not None and self.worker.isRunning():
+            self.status.showMessage(tr("Analysis is already running…"), 4000)
+            return
         has_annot = any(e.type.lower().startswith("sleep stage") for e in self.rec.annotations)
         dlg = AnalysisDialog(self, has_annot)
         if not dlg.exec():
@@ -853,16 +874,18 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.rule = dlg.rule.currentData()
         self.progress.show()
-        self.worker = Worker(analyze, self.rec, self.mapping, rule=self.rule,
-                             use_annot_hyp=dlg.use_annot.isChecked(),
-                             pediatric=self.study.get("pediatric", False), split_s=self.study.get("split_s"),
-                             naps=self.study.get("naps"), nap_mode=self.study.get("nap_mode", "MSLT"))
-        self.worker.kw["staging"] = dlg.method.currentData()
-        self.worker.kw["markers"] = self._markers()
-        self.worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
-        self.worker.done.connect(self._analysis_done)
-        self.worker.failed.connect(self._analysis_failed)
-        self.worker.start()
+        worker = Worker(analyze, self.rec, self.mapping, rule=self.rule,
+                        use_annot_hyp=dlg.use_annot.isChecked(),
+                        pediatric=self.study.get("pediatric", False), split_s=self.study.get("split_s"),
+                        naps=self.study.get("naps"), nap_mode=self.study.get("nap_mode", "MSLT"))
+        worker.kw["staging"] = dlg.method.currentData()
+        worker.kw["markers"] = self._markers()
+        worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
+        worker.done.connect(self._analysis_done)
+        worker.failed.connect(self._analysis_failed)
+        worker.finished.connect(lambda w=worker: self._on_analysis_worker_finished(w))
+        self.worker = worker
+        worker.start()
 
     def _analysis_failed(self, msg):
         self.progress.hide()
@@ -874,16 +897,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
             if resp == QtWidgets.QMessageBox.Yes:
                 from ..analysis import basic_analyze
+                if self.worker is not None and self.worker.isRunning():
+                    self.worker.wait(500)
                 self.progress.show()
-                self.worker = Worker(basic_analyze, self.rec, self.mapping)
-                self.worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
-                self.worker.done.connect(self._analysis_done)
-                self.worker.failed.connect(lambda m: (
+                worker = Worker(basic_analyze, self.rec, self.mapping)
+                worker.progress.connect(lambda m, p: (self.progress.setValue(p), self.status.showMessage(m)))
+                worker.done.connect(self._analysis_done)
+                worker.failed.connect(lambda m: (
                     setattr(self, "_pending_report", False),
                     self.progress.hide(),
                     QtWidgets.QMessageBox.critical(self, tr("Basic Analysis Failed"), m),
                 ))
-                self.worker.start()
+                worker.finished.connect(lambda w=worker: self._on_analysis_worker_finished(w))
+                self.worker = worker
+                worker.start()
             else:
                 self._pending_report = False
             return
@@ -952,12 +979,36 @@ class MainWindow(QtWidgets.QMainWindow):
             self.study = dlg.params()
             self.status.showMessage(f"检查类型：{dlg.kind.currentText()}，按 F5 重新分析", 6000)
 
+    def _apply_start_time_override(self, override_str: str | None) -> bool:
+        if self.rec is None:
+            return False
+        from ..io.sleepscreen_usb import parse_start_time_override
+        dt_ov = parse_start_time_override(override_str)
+        if dt_ov is not None:
+            self.rec.start_time = dt_ov
+            applied = True
+        else:
+            self.rec.start_time = getattr(self.rec, "_orig_start_time", self.rec.start_time)
+            applied = False
+        self.wave.set_start_time(self.rec.start_time)
+        self.overview.set_data(self.rec, self.result)
+        self._refresh_all()
+        return applied
+
     def edit_patient(self):
-        dlg = PatientDialog(self.patient, self)
+        dlg = PatientDialog(
+            self.patient,
+            self,
+            orig_start_time=getattr(self.rec, "_orig_start_time", None) if self.rec else None,
+            current_start_time=self.rec.start_time if self.rec else None,
+            has_recording=self.rec is not None,
+        )
         if dlg.exec():
             self.patient = dlg.info()
             if self.result:
                 self.result.metrics["patient"] = dict(self.patient)
+            if self.rec is not None:
+                self._apply_start_time_override(self.patient.get("start_time_override"))
             if self.rec and self.rec.path and self.rec.path.lower().endswith(".ssr"):
                 from ..io.sleepscreen_usb import get_download_dir, save_study_meta, study_patient_path
                 dl_root = os.path.abspath(get_download_dir())
@@ -1312,4 +1363,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dev_timer.stop()
         if self._dev_worker is not None and self._dev_worker.isRunning():
             self._dev_worker.wait(800)
+        if self.worker is not None and self.worker.isRunning():
+            if not self.worker.wait(1500):
+                QtWidgets.QMessageBox.warning(
+                    self, tr("Exit"),
+                    tr("Analysis is still running. Please wait for it to finish before exiting."),
+                )
+                self._dev_timer.start()
+                ev.ignore()
+                return
         ev.accept()

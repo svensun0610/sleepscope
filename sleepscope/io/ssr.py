@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import struct
 import zlib
@@ -17,8 +18,11 @@ import numpy as np
 
 from ..model import Event, Recording, Signal
 
+_log = logging.getLogger(__name__)
+
 SSR_HDR_MAGIC = b"SSR1"
 SSR_END_MAGIC = b"SSRE"
+SSR_SUPPORTED_VERSION = 1
 SSR_BLK_MAGIC = 0xA55A
 SSR_BLK_SIZE = 512
 SSR_BLK_HDR_SIZE = 12
@@ -92,6 +96,8 @@ def parse_ssr_header(blk: bytes) -> dict:
         ldc_rcount, ldc_settle, ldc_clkdiv, ldc_idrive0, ldc_idrive1,
     ) = vals
 
+    if version < 1 or version > SSR_SUPPORTED_VERSION:
+        raise ValueError(f"不支持的 .ssr 格式版本（v{version}，当前仅支持 v{SSR_SUPPORTED_VERSION}）")
     if enc_algo != 0:
         raise ValueError(f"暂不支持加密的 .ssr 文件（enc_algo={enc_algo}）")
 
@@ -162,8 +168,8 @@ def quick_ssr_summary(path: str) -> dict:
                     ftr = parse_ssr_footer(ftr_blk)
                     out["has_footer"] = True
                     out["duration_s"] = ftr["duration_ms"] / 1000.0
-    except Exception:
-        pass
+    except (OSError, ValueError, struct.error) as ex:
+        _log.debug("Failed to read SSR summary for %s: %s", path, ex)
     return out
 
 

@@ -443,6 +443,12 @@ TRANSLATIONS = {
             "该文件仅录制了 {d:.1f} 秒，传感器尚未完成初始化出波，请选择时长更长的记录文件。",
         "No Signal": "无信号",
         "[No Signal]": "[无信号]",
+        "Analysis is already running…": "分析正在进行中…",
+        "Analysis is still running. Please wait for it to finish before exiting.": "自动分析仍在运行，请等待完成后再退出。",
+        "Override Recording Start Time": "自定义记录开始时间",
+        "Original: {t}": "设备原始时间：{t}",
+        "Original: Unsynced": "设备原始时间：未校时",
+        "start time calibrated": "已校准开始时间",
     },
 }
 

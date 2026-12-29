@@ -31,8 +31,10 @@ ESS_Q = ["坐着阅读时", "看电视时", "在公共场所坐着不动(如剧�
 
 
 class PatientDialog(QtWidgets.QDialog):
-    def __init__(self, info: dict, parent=None):
+    def __init__(self, info: dict, parent=None, *, orig_start_time=None, current_start_time=None, has_recording=False):
         super().__init__(parent)
+        self._has_recording = bool(has_recording)
+        self._saved_override = str(info.get("start_time_override", "") or "")
         self.setWindowTitle(tr("Patient Info / Questionnaires (ESS, STOP-Bang)…"))
         tabs = QtWidgets.QTabWidget()
         lay = QtWidgets.QVBoxLayout(self)
@@ -51,6 +53,41 @@ class PatientDialog(QtWidgets.QDialog):
         for k in ("height", "weight"):
             self.fields[k].textChanged.connect(self._bmi)
         self._bmi()
+        self.override_time_cb = None
+        self.start_time_edit = None
+        if self._has_recording:
+            import datetime as _dt
+            from ..io.sleepscreen_usb import parse_start_time_override
+
+            ov_dt = parse_start_time_override(self._saved_override)
+            base_dt = ov_dt or current_start_time or orig_start_time
+            if base_dt is None:
+                today = _dt.date.today()
+                base_dt = _dt.datetime(today.year, today.month, today.day, 22, 0, 0)
+            self.override_time_cb = QtWidgets.QCheckBox(tr("Override Recording Start Time"))
+            self.override_time_cb.setChecked(ov_dt is not None)
+            self.start_time_edit = QtWidgets.QDateTimeEdit()
+            self.start_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+            self.start_time_edit.setCalendarPopup(True)
+            self.start_time_edit.setDateTime(QtCore.QDateTime(
+                base_dt.year, base_dt.month, base_dt.day,
+                base_dt.hour, base_dt.minute, base_dt.second,
+            ))
+            self.start_time_edit.setEnabled(ov_dt is not None)
+            self.override_time_cb.toggled.connect(self.start_time_edit.setEnabled)
+            orig_txt = (
+                tr("Original: {t}", t=orig_start_time.strftime("%Y-%m-%d %H:%M:%S"))
+                if orig_start_time is not None
+                else tr("Original: Unsynced")
+            )
+            orig_lab = QtWidgets.QLabel(orig_txt)
+            orig_lab.setStyleSheet("color:#6b7280;font-size:8pt;")
+            tbox = QtWidgets.QVBoxLayout()
+            tbox.setContentsMargins(0, 4, 0, 0)
+            tbox.setSpacing(2)
+            tbox.addWidget(self.start_time_edit)
+            tbox.addWidget(orig_lab)
+            f.addRow(self.override_time_cb, tbox)
         tabs.addTab(w, "基本信息")
         # ESS
         w2 = QtWidgets.QWidget()
@@ -99,6 +136,13 @@ class PatientDialog(QtWidgets.QDialog):
         d["ess_total"] = sum(d["ess"])
         d["stopbang"] = [int(c.isChecked()) for c in self.sb]
         d["stopbang_total"] = sum(d["stopbang"])
+        if self._has_recording and self.override_time_cb is not None and self.start_time_edit is not None:
+            if self.override_time_cb.isChecked():
+                d["start_time_override"] = self.start_time_edit.dateTime().toString("yyyy-MM-dd HH:mm:ss")
+            else:
+                d["start_time_override"] = ""
+        else:
+            d["start_time_override"] = self._saved_override
         return d
 
 

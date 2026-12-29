@@ -33,8 +33,8 @@ from sleepscope.io.ssr import (
     OXI_FLAG_FINGER_OUT,
     OXI_FLAG_VALID,
     SSR_BLK_MAGIC,
-    SSR_BLK_SIZE,
     is_ssr_file,
+    parse_ssr_header,
     quick_ssr_summary,
     read_ssr,
 )
@@ -728,5 +728,56 @@ def test_report_templates_and_auto_versioning(tmp_path):
     apply_exclusions(rec_empty, res_empty)
     assert np.isnan(res_empty.metrics["spo2_mean"])
     assert np.isnan(res_empty.metrics["t90_pct"])
+
+
+def test_parse_ssr_header_rejects_unsupported_version():
+    for bad_ver in (0, 2):
+        hdr = struct.pack(
+            "<4sHHIBBHII16sBB16sBBHHHHHHHBBHHHBB",
+            b"SSR1", bad_ver, 512, 1798292000, 1, 1, 1, 0x00010000, 1,
+            b"TESTSN0001\x00".ljust(16, b"\x00"),
+            0, 0, b"\x00" * 16,
+            1, 2, 240, 100, 25,
+            52, 61, 4375, 75, 1, 10,
+            0x2000, 0x0100, 0x2002, 18, 20,
+        )
+        with pytest.raises(ValueError, match="版本"):
+            parse_ssr_header(_seal_block(hdr.ljust(508, b"\x00")))
+
+
+def test_start_time_override_parse_and_study_meta_roundtrip(tmp_path):
+    import datetime as dt
+    from sleepscope.io.sleepscreen_usb import (
+        load_study_patient,
+        parse_start_time_override,
+        save_study_meta,
+    )
+
+    assert parse_start_time_override("2026-12-28 22:30:15") == dt.datetime(2026, 12, 28, 22, 30, 15)
+    assert parse_start_time_override("2026-12-28T22:30:15") == dt.datetime(2026, 12, 28, 22, 30, 15)
+    assert parse_start_time_override("") is None
+    assert parse_start_time_override("   ") is None
+    assert parse_start_time_override(None) is None
+    assert parse_start_time_override("not-a-date") is None
+
+    study_dir = tmp_path / "P009_demo"
+    study_dir.mkdir()
+    ssr_path = study_dir / "U00001_01.ssr"
+    _write_synthetic_ssr(ssr_path, time_valid=0)
+    raw_before = ssr_path.read_bytes()
+
+    save_study_meta(str(ssr_path), {"id": "P009", "start_time_override": "2026-12-28 22:30:00"})
+    pat = load_study_patient(str(ssr_path))
+    assert pat is not None
+    assert pat["start_time_override"] == "2026-12-28 22:30:00"
+    assert parse_start_time_override(pat["start_time_override"]) == dt.datetime(2026, 12, 28, 22, 30, 0)
+
+    # 取消勾选后写空字符串清除校准，原始 .ssr 文件字节保持完全不变
+    save_study_meta(str(ssr_path), {"id": "P009", "start_time_override": ""})
+    pat2 = load_study_patient(str(ssr_path))
+    assert pat2 is not None
+    assert pat2["start_time_override"] == ""
+    assert parse_start_time_override(pat2["start_time_override"]) is None
+    assert ssr_path.read_bytes() == raw_before
 
 

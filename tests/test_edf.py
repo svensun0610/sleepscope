@@ -43,3 +43,24 @@ def test_write_read_constant_signal_no_zero_division(tmp_path):
 def test_read_edf_missing_file_raises():
     with pytest.raises(Exception):
         read_edf("this_file_does_not_exist_12345.edf")
+
+
+def test_write_edf_atomic_preserves_existing_on_failure(tmp_path, monkeypatch):
+    """写入中途失败时应保留原有 EDF 文件并清理临时 .tmp 文件；正常写入不应残留 .tmp。"""
+    sig = Signal("EEG", np.linspace(-10.0, 10.0, 200), 10.0, "uV")
+    rec = Recording({"EEG": sig}, dt.datetime(2026, 1, 1, 22, 0, 0), patient="orig")
+    p = tmp_path / "atomic.edf"
+    write_edf(str(p), rec)
+    assert not (tmp_path / "atomic.edf.tmp").exists()
+    original_bytes = p.read_bytes()
+
+    import sleepscope.io.edf as edf_mod
+
+    def _boom_hstack(*args, **kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(edf_mod.np, "hstack", _boom_hstack)
+    with pytest.raises(OSError, match="simulated disk full"):
+        write_edf(str(p), rec)
+    assert p.read_bytes() == original_bytes
+    assert not (tmp_path / "atomic.edf.tmp").exists()
