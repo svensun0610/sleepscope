@@ -449,6 +449,19 @@ TRANSLATIONS = {
         "Original: {t}": "设备原始时间：{t}",
         "Original: Unsynced": "设备原始时间：未校时",
         "start time calibrated": "已校准开始时间",
+        "Required (Patient ID)": "必填（患者唯一标识）",
+        "Matched existing patient (ID: {pid}, {n} prior study/studies)": "已匹配已有患者（病历号：{pid}，历史检查 {n} 次）",
+        "Warning: ID '{pid}' is already linked to '{existing}'": "注意：病历号 {pid} 已关联姓名“{existing}”",
+        "Patient ID / Name Mismatch": "病历号与姓名不一致",
+        "Medical Record ID '{pid}' is already linked to '{existing}', but you entered '{current}'.\n"
+        "Please verify this is the same patient.":
+            "病历号 {pid} 在本地已关联姓名“{existing}”，当前填写为“{current}”。\n请确认是否为同一位患者。",
+        "Use Existing Name ({existing})": "使用已有姓名（{existing}）",
+        "Continue Anyway": "仍然继续",
+        "This recording already exists for Medical Record ID '{pid}':\n{path}\n"
+        "To assign it to another patient, please change the Medical Record ID first.":
+            "病历号 {pid} 下已存在同一份录音：\n{path}\n如需归档给其他患者，请先修改病历号。",
+        "Save Under New ID ({pid})": "以新病历号另存（{pid}）",
     },
 }
 

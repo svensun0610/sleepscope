@@ -540,8 +540,10 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         pg.setHorizontalSpacing(8)
         pg.setVerticalSpacing(6)
         self.p_id = QtWidgets.QLineEdit()
-        self.p_id.setPlaceholderText(tr("Required (unique ID)"))
+        self.p_id.setPlaceholderText(tr("Required (Patient ID)"))
+        self.p_id.editingFinished.connect(self._on_patient_id_edited)
         self.p_name = QtWidgets.QLineEdit()
+        self.p_name.editingFinished.connect(self._update_patient_id_hint)
         self.p_sex = QtWidgets.QComboBox()
         self.p_sex.addItems(["", "男", "女"])
         self.p_age = QtWidgets.QLineEdit()
@@ -772,9 +774,58 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             pat = meta.get("patient") if isinstance(meta.get("patient"), dict) else None
             if pat:
                 self._apply_patient(pat)
+                self.patient_hint.setStyleSheet("color:#0a7d32;font-size:8pt;")
                 self.patient_hint.setText(tr("Loaded saved patient info from local record"))
                 return
         self.patient_hint.setText("")
+
+    def _on_patient_id_edited(self):
+        pid = self.p_id.text().strip()
+        if not pid:
+            self.patient_hint.setText("")
+            return
+        from ..io.sleepscreen_usb import find_studies_by_patient_id, get_download_dir
+        studies = find_studies_by_patient_id(get_download_dir(), pid)
+        if not studies:
+            self.patient_hint.setText("")
+            return
+        latest = studies[0]["patient"]
+        cur_name = self.p_name.text().strip()
+        existing_name = str(latest.get("name", "")).strip()
+        if existing_name and cur_name and cur_name != existing_name:
+            self.patient_hint.setStyleSheet("color:#b45309;font-size:8pt;")
+            self.patient_hint.setText(
+                tr("Warning: ID '{pid}' is already linked to '{existing}'", pid=pid, existing=existing_name),
+            )
+            return
+        if not cur_name:
+            self._apply_patient(latest)
+        self.patient_hint.setStyleSheet("color:#0a7d32;font-size:8pt;")
+        self.patient_hint.setText(
+            tr("Matched existing patient (ID: {pid}, {n} prior study/studies)", pid=pid, n=len(studies)),
+        )
+
+    def _update_patient_id_hint(self):
+        pid = self.p_id.text().strip()
+        name = self.p_name.text().strip()
+        if not pid:
+            return
+        from ..io.sleepscreen_usb import find_patient_id_name_conflict, find_studies_by_patient_id, get_download_dir
+        dl_root = get_download_dir()
+        conflict = find_patient_id_name_conflict(dl_root, pid, name)
+        if conflict is not None:
+            existing_name = str(conflict["patient"].get("name", "")).strip()
+            self.patient_hint.setStyleSheet("color:#b45309;font-size:8pt;")
+            self.patient_hint.setText(
+                tr("Warning: ID '{pid}' is already linked to '{existing}'", pid=pid, existing=existing_name),
+            )
+            return
+        studies = find_studies_by_patient_id(dl_root, pid)
+        if studies:
+            self.patient_hint.setStyleSheet("color:#0a7d32;font-size:8pt;")
+            self.patient_hint.setText(
+                tr("Matched existing patient (ID: {pid}, {n} prior study/studies)", pid=pid, n=len(studies)),
+            )
 
     def _sync_time(self):
         if self._snapshot is None:
@@ -835,7 +886,13 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         ent = self._selected_entry()
         if not ent or self._snapshot is None:
             return
-        from ..io.sleepscreen_usb import find_local_study_matches, get_download_dir, save_study_meta
+        from ..io.sleepscreen_usb import (
+            exact_match_for_patient,
+            find_local_study_matches,
+            find_patient_id_name_conflict,
+            get_download_dir,
+            save_study_meta,
+        )
 
         dl_root = get_download_dir()
         matches = find_local_study_matches(
@@ -860,8 +917,75 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             self.p_id.setFocus()
             return
 
+        exact_same_pid = exact_match_for_patient(exact, patient["id"])
+        name_conflict = find_patient_id_name_conflict(
+            dl_root,
+            patient["id"],
+            patient.get("name", ""),
+            exclude_ssr_path=exact_same_pid["ssr_path"] if exact_same_pid else None,
+        )
+        if name_conflict is not None:
+            existing_name = str(name_conflict["patient"].get("name", "")).strip()
+            cbox = QtWidgets.QMessageBox(self)
+            cbox.setIcon(QtWidgets.QMessageBox.Warning)
+            cbox.setWindowTitle(tr("Patient ID / Name Mismatch"))
+            cbox.setText(
+                tr(
+                    "Medical Record ID '{pid}' is already linked to '{existing}', but you entered '{current}'.\n"
+                    "Please verify this is the same patient.",
+                    pid=patient["id"], existing=existing_name, current=patient.get("name", ""),
+                ),
+            )
+            btn_use_existing = cbox.addButton(
+                tr("Use Existing Name ({existing})", existing=existing_name), QtWidgets.QMessageBox.AcceptRole,
+            )
+            btn_keep = cbox.addButton(tr("Continue Anyway"), QtWidgets.QMessageBox.DestructiveRole)
+            cbox.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
+            cbox.setDefaultButton(btn_use_existing)
+            cbox.exec()
+            c_clicked = cbox.clickedButton()
+            if c_clicked is btn_use_existing:
+                self.p_name.setText(existing_name)
+                patient["name"] = existing_name
+            elif c_clicked is not btn_keep:
+                self.p_id.setFocus()
+                return
+
         overwrite_path = None
-        if exact:
+        if exact_same_pid is not None:
+            local_ssr = exact_same_pid["ssr_path"]
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setWindowTitle(tr("Recording Already Downloaded"))
+            box.setText(
+                tr(
+                    "This recording already exists for Medical Record ID '{pid}':\n{path}\n"
+                    "To assign it to another patient, please change the Medical Record ID first.",
+                    pid=patient["id"], path=local_ssr,
+                ),
+            )
+            btn_open_local = box.addButton(tr("Open Local Copy"), QtWidgets.QMessageBox.AcceptRole)
+            btn_redownload = box.addButton(tr("Re-download (Overwrite)"), QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(btn_open_local)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_open_local:
+                try:
+                    save_study_meta(local_ssr, patient)
+                except OSError:
+                    pass
+                if self.chk_open_after.isChecked():
+                    self.accept()
+                    self._on_open_path(local_ssr, patient)
+                else:
+                    self._render()
+                return
+            if clicked is btn_redownload:
+                overwrite_path = local_ssr
+            else:
+                return
+        elif exact:
             local_ssr = exact[0]["ssr_path"]
             box = QtWidgets.QMessageBox(self)
             box.setIcon(QtWidgets.QMessageBox.Question)
@@ -869,7 +993,9 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             box.setText(tr("This recording already exists on your computer:\n{path}", path=local_ssr))
             btn_open_local = box.addButton(tr("Open Local Copy"), QtWidgets.QMessageBox.AcceptRole)
             btn_redownload = box.addButton(tr("Re-download (Overwrite)"), QtWidgets.QMessageBox.DestructiveRole)
-            btn_new_copy = box.addButton(tr("Save as New Copy"), QtWidgets.QMessageBox.ActionRole)
+            btn_new_copy = box.addButton(
+                tr("Save Under New ID ({pid})", pid=patient["id"]), QtWidgets.QMessageBox.ActionRole,
+            )
             box.addButton(tr("Cancel"), QtWidgets.QMessageBox.RejectRole)
             box.setDefaultButton(btn_open_local)
             box.exec()

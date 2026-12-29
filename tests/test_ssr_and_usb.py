@@ -434,7 +434,10 @@ def test_study_download_duplicates_and_erase_sd(tmp_path):
     from sleepscope.io.sleepscreen_usb import (
         download_ssr_to_study,
         erase_sd_recordings,
+        exact_match_for_patient,
         find_local_study_matches,
+        find_patient_id_name_conflict,
+        find_studies_by_patient_id,
         load_study_meta,
         load_study_patient,
         save_study_meta,
@@ -486,12 +489,35 @@ def test_study_download_duplicates_and_erase_sd(tmp_path):
     m_conf = find_local_study_matches(str(dl_root), "20261228_095547.ssr", 999999, "SN123", 1798422947)
     assert not m_conf["exact"] and len(m_conf["name_conflict"]) == 1
 
-    # 4) 另存为新副本 -> 自动追加 _1
-    dst1_dup = download_ssr_to_study(
-        str(src1), {"id": "P001", "name": "张三"}, dst_root=str(dl_root), device_sn="SN123", start_unix=1798422947,
+    # 4) 方案 A：同一录音 + 同一病历号禁止重复另存 _1 副本
+    assert exact_match_for_patient(m_exact["exact"], "P001") is not None
+    assert exact_match_for_patient(m_exact["exact"], "P009") is None
+    with pytest.raises(FileExistsError):
+        download_ssr_to_study(
+            str(src1), {"id": "P001", "name": "张三"}, dst_root=str(dl_root), device_sn="SN123", start_unix=1798422947,
+        )
+    assert not (dl_root / "P001_张三_20261228_095547_1").exists()
+
+    # 同一录音改用不同病历号允许另存
+    dst1_other = download_ssr_to_study(
+        str(src1), {"id": "P009", "name": "李四"}, dst_root=str(dl_root), device_sn="SN123", start_unix=1798422947,
     )
-    assert dst1_dup != dst1
-    assert os.path.basename(os.path.dirname(dst1_dup)) == "P001_张三_20261228_095547_1"
+    assert os.path.basename(os.path.dirname(dst1_other)) == "P009_李四_20261228_095547"
+
+    # 同一患者多次监测（不同录音 + 同一病历号）允许新建研究目录
+    dst2_same_pid = download_ssr_to_study(
+        str(src2), {"id": "P001", "name": "张三"}, dst_root=str(dl_root), device_sn="SN123", start_unix=1798426800,
+    )
+    assert os.path.basename(os.path.dirname(dst2_same_pid)) == "P001_张三_20261228_110000"
+    studies_p001 = find_studies_by_patient_id(str(dl_root), "P001")
+    assert len(studies_p001) == 2
+
+    # 病历号与姓名一致性检查（同姓名/空姓名不报冲突，不同姓名报冲突，exclude 排除自身）
+    assert find_patient_id_name_conflict(str(dl_root), "P001", "张三") is None
+    assert find_patient_id_name_conflict(str(dl_root), "P001", "") is None
+    conf = find_patient_id_name_conflict(str(dl_root), "P001", "王五")
+    assert conf is not None and conf["patient"]["name"] == "张三"
+    assert find_patient_id_name_conflict(str(dl_root), "P009", "王五", exclude_ssr_path=dst1_other) is None
 
     # 5) 取消下载 -> 清理 .part 和新建空目录
     ev = threading.Event()

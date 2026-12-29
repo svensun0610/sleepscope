@@ -629,12 +629,84 @@ def find_local_study_matches(root_dir: str, src_name: str, src_size: int,
     return {"exact": exact, "name_conflict": name_conflict}
 
 
+def find_studies_by_patient_id(root_dir: str, patient_id: str) -> list[dict]:
+    """按病历号（Patient ID）检索本地下载目录下已有的研究记录，按下载/修改时间倒序排列。"""
+    pid = (patient_id or "").strip()
+    if not pid:
+        return []
+    found: list[tuple[str, float, dict]] = []
+    for local_ssr in _iter_local_ssr_files(root_dir):
+        meta = load_study_meta(local_ssr)
+        if not isinstance(meta, dict):
+            continue
+        pat = meta.get("patient") if isinstance(meta.get("patient"), dict) else None
+        if not pat:
+            continue
+        if str(pat.get("id", "")).strip() != pid:
+            continue
+        src_meta = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+        dl_at = str(src_meta.get("downloaded_at", "") or "")
+        try:
+            mtime = os.path.getmtime(local_ssr)
+        except OSError:
+            mtime = 0.0
+        found.append((dl_at, mtime, {
+            "ssr_path": local_ssr,
+            "study_dir": os.path.dirname(local_ssr),
+            "meta": meta,
+            "patient": dict(pat),
+        }))
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in found]
+
+
+def find_patient_id_name_conflict(
+    root_dir: str,
+    patient_id: str,
+    patient_name: str,
+    *,
+    exclude_ssr_path: Optional[str] = None,
+) -> Optional[dict]:
+    """检查同一病历号在本地记录中是否已关联了不同姓名（防张冠李戴）。"""
+    name = (patient_name or "").strip()
+    if not name:
+        return None
+    excl = os.path.abspath(exclude_ssr_path) if exclude_ssr_path else None
+    for entry in find_studies_by_patient_id(root_dir, patient_id):
+        if excl and os.path.abspath(entry["ssr_path"]) == excl:
+            continue
+        existing_name = str(entry["patient"].get("name", "")).strip()
+        if existing_name and existing_name != name:
+            return entry
+    return None
+
+
+def exact_match_for_patient(exact_matches: list[dict], patient_id: str) -> Optional[dict]:
+    """在精确匹配的本地录音列表中查找归属同一病历号的副本。"""
+    pid = (patient_id or "").strip()
+    if not pid:
+        return None
+    safe_prefix = _sanitize_folder_part(pid) + "_"
+    for entry in exact_matches or []:
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else None
+        pat = meta.get("patient") if isinstance(meta, dict) and isinstance(meta.get("patient"), dict) else None
+        if pat and str(pat.get("id", "")).strip():
+            if str(pat.get("id", "")).strip() == pid:
+                return entry
+            continue
+        folder = os.path.basename(entry.get("study_dir") or os.path.dirname(entry.get("ssr_path", "")))
+        if safe_prefix != "_" and folder.startswith(safe_prefix):
+            return entry
+    return None
+
+
 def download_ssr_to_study(
     src_path: str,
     patient: dict,
     *,
     dst_root: Optional[str] = None,
     overwrite_ssr_path: Optional[str] = None,
+    allow_duplicate_same_patient: bool = False,
     device_sn: str = "",
     start_unix: int = 0,
     progress_cb=None,
@@ -642,12 +714,17 @@ def download_ssr_to_study(
     chunk_size: int = 262144,
     settings_path: Optional[str] = None,
 ) -> str:
-    """按方案 B 将设备 `.ssr` 分块下载到本地研究文件夹并写入 `patient.json`。"""
+    """按方案 B 将设备 `.ssr` 分块下载到本地研究文件夹并写入 `patient.json`。
+
+    方案 A（病历号作为 Patient ID）：同一患者可下载多份不同录音；但同一份录音默认不允许
+    用同一病历号重复另存为 `_1` 冗余副本（如需覆盖请传 `overwrite_ssr_path`）。
+    """
     pid = str((patient or {}).get("id", "")).strip()
     if not pid:
         raise ValueError("Medical Record ID is required")
 
     src_name = os.path.basename(src_path)
+    total = os.path.getsize(src_path)
     created_new_dir = False
     if overwrite_ssr_path:
         dst = os.path.abspath(overwrite_ssr_path)
@@ -655,6 +732,15 @@ def download_ssr_to_study(
         os.makedirs(study_dir, exist_ok=True)
     else:
         target_root = ensure_download_dir(dst_root, settings_path=settings_path)
+        if not allow_duplicate_same_patient:
+            matches = find_local_study_matches(
+                target_root, src_name, total, device_sn=device_sn, start_unix=start_unix,
+            )
+            dup = exact_match_for_patient(matches["exact"], pid)
+            if dup is not None:
+                raise FileExistsError(
+                    f"Recording already downloaded for Medical Record ID '{pid}': {dup['ssr_path']}"
+                )
         base_folder = build_study_dir_name(pid, src_name, str((patient or {}).get("name", "")))
         study_dir = os.path.join(target_root, base_folder)
         idx = 1
@@ -665,7 +751,6 @@ def download_ssr_to_study(
         created_new_dir = True
         dst = os.path.join(study_dir, src_name)
 
-    total = os.path.getsize(src_path)
     if os.path.abspath(src_path) == os.path.abspath(dst):
         if progress_cb is not None:
             progress_cb(total, total)
