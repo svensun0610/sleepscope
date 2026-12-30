@@ -699,6 +699,14 @@ class _DownloadThread(QtCore.QThread):
             self.finished_ok.emit(dst)
 
 
+def _format_duration(dur_s: float | None) -> str:
+    """统一将下载列表“记录时长”格式化为 HH:MM:SS。"""
+    if dur_s is None:
+        return "—"
+    from ..utils import fmt_hms
+    return fmt_hms(dur_s)
+
+
 def _format_recording_time(start_unix: int, dur_s: float | None, mtime: float) -> str:
     """格式化下载列表的“记录时间”列（优先显示起止时间段，未校时回退文件系统修改时间）。"""
     if start_unix and start_unix > 0:
@@ -930,7 +938,6 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
 
         from ..io.sleepscreen_usb import find_local_study_matches, get_download_dir
         from ..io.ssr import quick_ssr_summary
-        from ..utils import fmt_hms
 
         dl_root = get_download_dir()
         prev_row = max(0, self.table.currentRow())
@@ -939,12 +946,7 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         for i, (full, name, sz, mtime) in enumerate(s.ssr_files):
             summary = quick_ssr_summary(full)
             dur_s = summary.get("duration_s")
-            if dur_s is None:
-                dur_txt = "—"
-            elif dur_s < 10.0:
-                dur_txt = f"{dur_s:.1f}s"
-            else:
-                dur_txt = fmt_hms(dur_s)
+            dur_txt = _format_duration(dur_s)
             sz_txt = f"{sz / (1024 * 1024):.2f} MB" if sz >= 1024 * 1024 else f"{sz / 1024:.1f} KB"
             start_unix = int(summary["start_unix"]) if summary.get("time_valid") and summary.get("start_unix") else 0
             mt_txt = _format_recording_time(start_unix, dur_s, mtime)

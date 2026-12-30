@@ -815,8 +815,13 @@ def test_start_time_override_parse_and_study_meta_roundtrip(tmp_path):
 
 def test_download_dialog_format_helpers():
     import datetime as dt
-    from sleepscope.gui.dialogs import _format_local_status, _format_recording_time
+    from sleepscope.gui.dialogs import _format_duration, _format_local_status, _format_recording_time
     from sleepscope.i18n import set_language
+
+    assert _format_duration(None) == "—"
+    assert _format_duration(0.4) == "00:00:00"
+    assert _format_duration(5.2) == "00:00:05"
+    assert _format_duration(843.9) == "00:14:04"
 
     st_same = int(dt.datetime(2026, 12, 30, 10, 0, 0).timestamp())
     assert _format_recording_time(st_same, 3600.0, st_same) == "2026-12-30 10:00 – 11:00"
