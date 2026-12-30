@@ -875,5 +875,54 @@ def test_usb_local_mount_filter_and_non_device_port_cache(tmp_path):
         _NON_SLEEPSCREEN_PORTS.pop(fp, None)
 
 
+def test_cdc_erase_recordings_and_legacy_fallback(tmp_path, monkeypatch):
+    from sleepscope.io import sleepscreen_usb as su
+
+    sent = []
+
+    def fake_open(port):
+        return 42
+
+    def fake_close(fd):
+        pass
+
+    def fake_transact_ok(fd, cmd, seq, payload=b"", timeout=4.0):
+        sent.append((cmd, payload))
+        return 0, struct.pack("<HI", 1, 30400)
+
+    monkeypatch.setattr(su.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(su, "_open_cdc", fake_open)
+    monkeypatch.setattr(su.os, "close", fake_close)
+    monkeypatch.setattr(su, "_transact", fake_transact_ok)
+
+    # 校验安全文件名拒绝路径穿越
+    with pytest.raises(ValueError, match="Unsafe"):
+        su.erase_sd_via_cdc("/dev/fake", filenames=["../evil.ssr"])
+
+    # 指定多文件擦除：只有最后一个带 reattach=1
+    deleted, errs, used_cdc = su.erase_device_recordings(
+        "/dev/fake", None, filenames=["a.ssr", "b.ssr"],
+    )
+    assert used_cdc is True and deleted == 2 and errs == []
+    assert len(sent) == 2
+    assert sent[0] == (su.CMD_ERASE_REC, struct.pack("<IB", su.ERASE_MAGIC, 0) + b"a.ssr")
+    assert sent[1] == (su.CMD_ERASE_REC, struct.pack("<IB", su.ERASE_MAGIC, 1) + b"b.ssr")
+
+    # 旧固件返回 STATUS_UNSUPPORTED (0xFF) -> 自动回退文件删除
+    rec_dir = tmp_path / "REC"
+    rec_dir.mkdir()
+    f1 = rec_dir / "old.ssr"
+    f1.write_bytes(b"data")
+
+    def fake_transact_unsup(fd, cmd, seq, payload=b"", timeout=4.0):
+        return su.STATUS_UNSUPPORTED, b""
+
+    monkeypatch.setattr(su, "_transact", fake_transact_unsup)
+    deleted2, errs2, used_cdc2 = su.erase_device_recordings("/dev/fake", str(tmp_path), filenames=None)
+    assert used_cdc2 is False and deleted2 == 1 and errs2 == []
+    assert not f1.exists()
+
+
+
 
 

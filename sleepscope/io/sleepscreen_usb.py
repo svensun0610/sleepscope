@@ -31,6 +31,9 @@ CMD_GET_STATUS = 0x03
 CMD_SET_TIME = 0x10
 CMD_GET_TIME = 0x11
 CMD_GET_FAULT = 0x50
+CMD_ERASE_REC = 0x52
+ERASE_MAGIC = 0x45524153  # "ERAS"
+STATUS_UNSUPPORTED = 0xFF
 
 STATE_NAMES = {0: "BOOT", 1: "IDLE", 2: "RECORD", 3: "USB", 4: "SHUTDOWN"}
 SENSOR_NAMES = ("RIP", "FLOW", "IMU", "SPO2", "MIC", "BATT")
@@ -878,6 +881,104 @@ def download_ssr_to_study(
         "downloaded_at": dt.datetime.now().isoformat(timespec="seconds"),
     })
     return dst
+
+
+def _is_safe_ssr_filename(fn: str) -> bool:
+    return bool(
+        fn
+        and os.path.basename(fn) == fn
+        and not fn.startswith(".")
+        and "/" not in fn
+        and "\\" not in fn
+        and ":" not in fn
+        and fn.lower().endswith(".ssr")
+    )
+
+
+def erase_sd_via_cdc(
+    port: str,
+    filenames: Optional[list[str]] = None,
+    *,
+    reattach: bool = True,
+    timeout: float = 4.0,
+) -> tuple[int, list[str], int]:
+    """通过 USB CDC 指令让 MCU 本地安全擦除 `REC/*.ssr`（配合只读 MSC 单写入者架构）。
+
+    若固件不支持 `CMD_ERASE_REC`（返回 `STATUS_UNSUPPORTED`），抛出 `NotImplementedError`。
+    返回 `(deleted_count, errors, free_mb)`。
+    """
+    if not port or not os.path.exists(port):
+        raise OSError(f"Serial port not available: {port}")
+
+    targets: list[str] | None
+    if filenames is None:
+        targets = None
+    else:
+        targets = []
+        for fn in filenames:
+            if not _is_safe_ssr_filename(fn):
+                raise ValueError(f"Unsafe filename: {fn}")
+            targets.append(fn)
+        if not targets:
+            return 0, [], 0
+
+    fd = _open_cdc(port)
+    seq = 1
+    total_deleted = 0
+    errors: list[str] = []
+    last_free_mb = 0
+    try:
+        if targets is None:
+            payload = struct.pack("<IB", ERASE_MAGIC, 1 if reattach else 0)
+            st, pl = _transact(fd, CMD_ERASE_REC, seq, payload, timeout=timeout)
+            if st == STATUS_UNSUPPORTED:
+                raise NotImplementedError("Device firmware does not support CDC erase")
+            if st != 0:
+                errors.append(f"erase_all failed (status={st})")
+            elif len(pl) >= 6:
+                d_cnt, last_free_mb = struct.unpack("<HI", pl[:6])
+                total_deleted += int(d_cnt)
+        else:
+            for idx, name in enumerate(targets):
+                do_reattach = reattach and (idx == len(targets) - 1)
+                name_b = name.encode("ascii")
+                payload = struct.pack("<IB", ERASE_MAGIC, 1 if do_reattach else 0) + name_b
+                st, pl = _transact(fd, CMD_ERASE_REC, seq, payload, timeout=timeout)
+                seq = (seq + 1) & 0xFF
+                if st == STATUS_UNSUPPORTED:
+                    raise NotImplementedError("Device firmware does not support CDC erase")
+                if st != 0:
+                    errors.append(f"{name}: status={st}")
+                elif len(pl) >= 6:
+                    d_cnt, last_free_mb = struct.unpack("<HI", pl[:6])
+                    total_deleted += int(d_cnt)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return total_deleted, errors, last_free_mb
+
+
+def erase_device_recordings(
+    port: Optional[str],
+    mount_dir: Optional[str],
+    filenames: Optional[list[str]] = None,
+) -> tuple[int, list[str], bool]:
+    """统一擦除入口：优先走 CDC 单写入者擦除；旧固件或无串口时自动回退文件删除。
+
+    返回 `(deleted_count, errors, used_cdc)`。
+    """
+    if port:
+        try:
+            deleted, errs, _free_mb = erase_sd_via_cdc(port, filenames=filenames, reattach=True)
+            return deleted, errs, True
+        except NotImplementedError:
+            pass
+    if not mount_dir:
+        return 0, ["No device mount directory available"], False
+    deleted, errs = erase_sd_recordings(mount_dir, filenames=filenames)
+    return deleted, errs, False
 
 
 def erase_sd_recordings(mount_dir: str, filenames: Optional[list[str]] = None) -> tuple[int, list[str]]:

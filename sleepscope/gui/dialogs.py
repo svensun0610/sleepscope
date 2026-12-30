@@ -1319,7 +1319,7 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
         s = self._snapshot
         if s is None or not s.mount_dir or not s.ssr_files:
             return
-        from ..io.sleepscreen_usb import erase_sd_recordings, find_local_study_matches, get_download_dir
+        from ..io.sleepscreen_usb import erase_device_recordings, find_local_study_matches, get_download_dir
         from ..io.ssr import quick_ssr_summary
 
         dl_root = get_download_dir()
@@ -1367,11 +1367,15 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
             return
 
         try:
-            deleted, errs = erase_sd_recordings(s.mount_dir, filenames=targets)
+            deleted, errs, used_cdc = erase_device_recordings(s.port, s.mount_dir, filenames=targets)
         except Exception as ex:
             QtWidgets.QMessageBox.critical(self, tr("Erase SD Data…"), str(ex))
             return
-        self._refresh()
+        if used_cdc and deleted > 0:
+            # 设备擦除后会软重连刷新只读盘视图，延迟 2.5s 非阻塞刷新列表
+            QtCore.QTimer.singleShot(2500, self._refresh)
+        else:
+            self._refresh()
         if errs:
             QtWidgets.QMessageBox.warning(
                 self, tr("Erase SD Data…"),
