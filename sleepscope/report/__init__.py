@@ -1,3 +1,4 @@
+from .docx_report import build_docx_report, is_docx_available  # noqa
 from .pdf_report import (  # noqa
     REPORT_TEMPLATES,
     build_report,
@@ -6,4 +7,27 @@ from .pdf_report import (  # noqa
     overview_figure,
     set_report_prefs,
     suggest_report_template,
+)
+from .templates import (  # noqa
+    ACCENT_PRESETS,
+    ALL_PATIENT_FIELDS,
+    ALL_SECTIONS,
+    ALL_TREND_PANELS,
+    BUILTIN_TEMPLATE_IDS,
+    RELIABILITY_MODES,
+    REPORT_FORMATS,
+    default_comment_phrases,
+    delete_template,
+    duplicate_template,
+    export_template_file,
+    get_template,
+    import_template_file,
+    list_templates,
+    load_comment_phrases,
+    load_report_draft,
+    report_draft_path,
+    resolve_report_paths,
+    save_comment_phrases,
+    save_report_draft,
+    save_template,
 )

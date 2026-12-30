@@ -402,30 +402,134 @@ class ChannelFilterDialog(QtWidgets.QDialog):
 
 
 class ReportDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None, *, default_template="psg", clinic="", doctor="", comments="", save_preview=""):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        default_template="psg",
+        clinic="",
+        doctor="",
+        comments="",
+        save_preview="",
+        templates=None,
+        department="",
+        reviewer="",
+        report_date="",
+        output_format="pdf",
+        has_existing_report=False,
+        rec_path=None,
+        fallback_dir=None,
+        last_pdf="",
+        last_docx="",
+    ):
         super().__init__(parent)
-        from ..report import REPORT_TEMPLATES
+        from ..report import is_docx_available, list_templates, load_comment_phrases
+
+        self._rec_path = rec_path
+        self._fallback_dir = fallback_dir
+        self._last_pdf = last_pdf
+        self._last_docx = last_docx
+        self._has_existing = bool(has_existing_report)
+        self._static_preview = save_preview
+        self._templates = list(templates) if templates is not None else list_templates()
+        self._docx_ok = is_docx_available()
+        self._phrases = load_comment_phrases()
+
         self.setWindowTitle(tr("Generate Report"))
-        self.resize(460, 320)
+        self.resize(560, 440)
         form = QtWidgets.QFormLayout(self)
+
+        # 模板选择 + 模板设置按钮
+        tpl_row = QtWidgets.QHBoxLayout()
         self.template = QtWidgets.QComboBox()
-        for key, label in REPORT_TEMPLATES.items():
-            self.template.addItem(tr(label), key)
-        idx = self.template.findData(default_template)
-        if idx >= 0:
-            self.template.setCurrentIndex(idx)
+        self.btn_tpl_cfg = QtWidgets.QPushButton(tr("Template Settings…"))
+        self.btn_tpl_cfg.clicked.connect(self._open_template_editor)
+        tpl_row.addWidget(self.template, 1)
+        tpl_row.addWidget(self.btn_tpl_cfg)
+        self._reload_template_combo(default_template)
+        self.template.currentIndexChanged.connect(self._on_template_changed)
+        form.addRow(tr("Report Template"), tpl_row)
+
+        # 机构与科室
+        org_row = QtWidgets.QHBoxLayout()
         self.clinic = QtWidgets.QLineEdit(clinic or tr("Sleep Center"))
+        self.department = QtWidgets.QLineEdit(department or "")
+        self.department.setPlaceholderText(tr("Department"))
+        org_row.addWidget(self.clinic, 3)
+        org_row.addWidget(self.department, 2)
+        form.addRow(tr("Institution Name"), org_row)
+
+        # 判读医生 / 审核医生
+        doc_row = QtWidgets.QHBoxLayout()
         self.doctor = QtWidgets.QLineEdit(doctor or "")
+        self.reviewer = QtWidgets.QLineEdit(reviewer or "")
+        self.reviewer.setPlaceholderText(tr("Reviewed By"))
+        doc_row.addWidget(self.doctor, 1)
+        doc_row.addWidget(QtWidgets.QLabel(tr("Reviewed By")))
+        doc_row.addWidget(self.reviewer, 1)
+        form.addRow(tr("Scoring Physician"), doc_row)
+
+        # 报告日期
+        self.date_edit = QtWidgets.QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        parsed_d = QtCore.QDate.fromString(report_date, "yyyy-MM-dd") if report_date else QtCore.QDate()
+        self.date_edit.setDate(parsed_d if parsed_d.isValid() else QtCore.QDate.currentDate())
+        form.addRow(tr("Report Date"), self.date_edit)
+
+        # 常用结论快捷插入 + 意见框
+        phr_row = QtWidgets.QHBoxLayout()
+        self.phrase_combo = QtWidgets.QComboBox()
+        self.btn_insert_phrase = QtWidgets.QPushButton(tr("Insert"))
+        self.btn_insert_phrase.clicked.connect(self._insert_phrase)
+        self.btn_manage_phrases = QtWidgets.QPushButton(tr("Manage Phrases…"))
+        self.btn_manage_phrases.clicked.connect(self._manage_phrases)
+        self._reload_phrases_combo()
+        phr_row.addWidget(self.phrase_combo, 1)
+        phr_row.addWidget(self.btn_insert_phrase)
+        phr_row.addWidget(self.btn_manage_phrases)
+        form.addRow(tr("Quick Phrases"), phr_row)
+
         self.comments = QtWidgets.QPlainTextEdit(comments or "")
-        form.addRow(tr("Report Template"), self.template)
-        form.addRow(tr("Institution Name"), self.clinic)
-        form.addRow(tr("Scoring Physician"), self.doctor)
+        self.comments.setMinimumHeight(96)
         form.addRow(tr("Physician's Comments"), self.comments)
-        if save_preview:
-            lbl = QtWidgets.QLabel(tr("Auto-save to: {path}", path=save_preview))
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("color:#666;font-size:8pt;")
-            form.addRow(lbl)
+
+        # 输出格式
+        self.format_combo = QtWidgets.QComboBox()
+        self.format_combo.addItem(tr("PDF (.pdf)"), "pdf")
+        self.format_combo.addItem(tr("Word (.docx)"), "docx")
+        self.format_combo.addItem(tr("PDF + Word (.pdf & .docx)"), "both")
+        if not self._docx_ok:
+            for idx in (1, 2):
+                item = self.format_combo.model().item(idx)
+                if item is not None:
+                    item.setEnabled(False)
+            self.format_combo.setToolTip(tr("python-docx is not installed; Word (.docx) export is unavailable."))
+        want_fmt = output_format if (output_format == "pdf" or self._docx_ok) else "pdf"
+        fidx = self.format_combo.findData(want_fmt)
+        if fidx >= 0:
+            self.format_combo.setCurrentIndex(fidx)
+        self.format_combo.currentIndexChanged.connect(self._update_preview)
+        form.addRow(tr("Output Format"), self.format_combo)
+
+        # 保存策略（存在历史报告时可切换覆盖）
+        self.rb_new = QtWidgets.QRadioButton(tr("New Version"))
+        self.rb_overwrite = QtWidgets.QRadioButton(tr("Overwrite Last Version"))
+        self.rb_new.setChecked(True)
+        self.rb_new.toggled.connect(self._update_preview)
+        if self._has_existing:
+            mode_row = QtWidgets.QHBoxLayout()
+            mode_row.addWidget(self.rb_new)
+            mode_row.addWidget(self.rb_overwrite)
+            mode_row.addStretch(1)
+            form.addRow(tr("Save Mode"), mode_row)
+
+        self.preview_label = QtWidgets.QLabel("")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setStyleSheet("color:#666;font-size:8pt;")
+        form.addRow(self.preview_label)
+        self._update_preview()
+
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         ok_btn = bb.button(QtWidgets.QDialogButtonBox.Ok)
         if ok_btn is not None:
@@ -434,8 +538,102 @@ class ReportDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         form.addRow(bb)
 
+    def _reload_template_combo(self, select_id: str):
+        self.template.blockSignals(True)
+        self.template.clear()
+        for t in self._templates:
+            lbl = tr(t["name"]) if t.get("builtin") else t["name"]
+            self.template.addItem(lbl, t["id"])
+        idx = self.template.findData(select_id)
+        if idx < 0 and self.template.count() > 0:
+            idx = 0
+        if idx >= 0:
+            self.template.setCurrentIndex(idx)
+        self.template.blockSignals(False)
+
+    def _reload_phrases_combo(self):
+        self.phrase_combo.clear()
+        for p in self._phrases:
+            self.phrase_combo.addItem(p["title"], p["text"])
+        has_p = bool(self._phrases)
+        self.phrase_combo.setEnabled(has_p)
+        self.btn_insert_phrase.setEnabled(has_p)
+
+    def _on_template_changed(self):
+        tid = self.selected_template()
+        tpl = next((t for t in self._templates if t["id"] == tid), None)
+        if tpl is None:
+            return
+        if not self.department.text().strip() and tpl.get("department"):
+            self.department.setText(tpl["department"])
+        if not self.reviewer.text().strip() and tpl.get("default_reviewer"):
+            self.reviewer.setText(tpl["default_reviewer"])
+
+    def _open_template_editor(self):
+        from ..report import list_templates
+        from .report_template_dialog import ReportTemplateDialog
+
+        dlg = ReportTemplateDialog(self, initial_template_id=self.selected_template())
+        if dlg.exec():
+            self._templates = list_templates()
+            self._reload_template_combo(dlg.selected_template_id())
+            self._on_template_changed()
+
+    def _insert_phrase(self):
+        txt = str(self.phrase_combo.currentData() or "").strip()
+        if not txt:
+            return
+        cur = self.comments.toPlainText().rstrip()
+        self.comments.setPlainText((cur + "\n" + txt) if cur else txt)
+
+    def _manage_phrases(self):
+        from ..report import load_comment_phrases
+        from .report_template_dialog import CommentPhrasesDialog
+
+        dlg = CommentPhrasesDialog(self)
+        if dlg.exec():
+            self._phrases = load_comment_phrases()
+            self._reload_phrases_combo()
+
+    def _update_preview(self):
+        from ..report import resolve_report_paths
+
+        mode = "overwrite" if (self._has_existing and self.rb_overwrite.isChecked()) else "new"
+        fmt = self.selected_format()
+        if self._rec_path is not None or self._fallback_dir is not None:
+            paths = resolve_report_paths(
+                self._rec_path,
+                fmt,
+                mode=mode,
+                last_pdf=self._last_pdf,
+                last_docx=self._last_docx,
+                fallback_dir=self._fallback_dir,
+            )
+            joined = " | ".join(paths.values())
+            key = "Auto-overwrite: {path}" if mode == "overwrite" else "Auto-save to: {path}"
+            self.preview_label.setText(tr(key, path=joined))
+        elif self._static_preview:
+            self.preview_label.setText(tr("Auto-save to: {path}", path=self._static_preview))
+
     def selected_template(self) -> str:
         return str(self.template.currentData() or "psg")
+
+    def selected_format(self) -> str:
+        return str(self.format_combo.currentData() or "pdf")
+
+    def values(self) -> dict:
+        mode = "overwrite" if (self._has_existing and self.rb_overwrite.isChecked()) else "new"
+        return {
+            "template_id": self.selected_template(),
+            "clinic": self.clinic.text().strip(),
+            "department": self.department.text().strip(),
+            "doctor": self.doctor.text().strip(),
+            "reviewer": self.reviewer.text().strip(),
+            "report_date": self.date_edit.date().toString("yyyy-MM-dd"),
+            "comments": self.comments.toPlainText(),
+            "output_format": self.selected_format(),
+            "save_mode": mode,
+        }
 
 
 class DeviceImportDialog(QtWidgets.QDialog):
@@ -501,6 +699,36 @@ class _DownloadThread(QtCore.QThread):
             self.finished_ok.emit(dst)
 
 
+def _format_recording_time(start_unix: int, dur_s: float | None, mtime: float) -> str:
+    """格式化下载列表的“记录时间”列（优先显示起止时间段，未校时回退文件系统修改时间）。"""
+    if start_unix and start_unix > 0:
+        st = dt.datetime.fromtimestamp(start_unix)
+        if dur_s is not None and dur_s >= 1.0:
+            en = dt.datetime.fromtimestamp(start_unix + dur_s)
+            if en.date() == st.date():
+                return f"{st.strftime('%Y-%m-%d %H:%M')} – {en.strftime('%H:%M')}"
+            if en.year == st.year:
+                return f"{st.strftime('%Y-%m-%d %H:%M')} – {en.strftime('%m-%d %H:%M')}"
+            return f"{st.strftime('%Y-%m-%d %H:%M')} – {en.strftime('%Y-%m-%d %H:%M')}"
+        return st.strftime("%Y-%m-%d %H:%M:%S")
+    return dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _format_local_status(matches: dict) -> tuple[bool, str]:
+    """格式化下载列表的“本地状态”列（已下载时附带本地归属病历号/姓名）。"""
+    exact = (matches or {}).get("exact") or []
+    if not exact:
+        return False, tr("Not Downloaded")
+    meta = exact[0].get("meta") if isinstance(exact[0], dict) else {}
+    pat = meta.get("patient") if isinstance(meta, dict) and isinstance(meta.get("patient"), dict) else {}
+    pid = str(pat.get("id", "") or "").strip()
+    pname = str(pat.get("name", "") or "").strip()
+    tag = " ".join(x for x in (pid, pname) if x)
+    if tag:
+        return True, tr("Downloaded ({tag})", tag=tag)
+    return True, tr("Downloaded")
+
+
 class SleepScreenDeviceDialog(QtWidgets.QDialog):
     """SleepScreen V1 USB 设备管理弹窗：查看状态/电池/RTC/故障、校时、按次下载（含必填病历号）、重复检测与安全擦除 SD 卡。"""
 
@@ -522,7 +750,7 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
 
         self.table = QtWidgets.QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
-            tr("File Name"), tr("Duration"), tr("Size"), tr("Modified"), tr("Local Status"),
+            tr("File Name"), tr("Duration"), tr("Size"), tr("Recording Time"), tr("Local Status"),
         ])
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
@@ -719,13 +947,9 @@ class SleepScreenDeviceDialog(QtWidgets.QDialog):
                 dur_txt = fmt_hms(dur_s)
             sz_txt = f"{sz / (1024 * 1024):.2f} MB" if sz >= 1024 * 1024 else f"{sz / 1024:.1f} KB"
             start_unix = int(summary["start_unix"]) if summary.get("time_valid") and summary.get("start_unix") else 0
-            if start_unix:
-                mt_txt = dt.datetime.fromtimestamp(start_unix).strftime("%Y-%m-%d %H:%M:%S")
-            else:
-                mt_txt = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            mt_txt = _format_recording_time(start_unix, dur_s, mtime)
             matches = find_local_study_matches(dl_root, name, sz, device_sn=s.sn, start_unix=start_unix)
-            is_downloaded = bool(matches["exact"])
-            status_txt = tr("Downloaded") if is_downloaded else tr("Not Downloaded")
+            is_downloaded, status_txt = _format_local_status(matches)
 
             it_name = QtWidgets.QTableWidgetItem(name)
             it_name.setData(QtCore.Qt.UserRole, {

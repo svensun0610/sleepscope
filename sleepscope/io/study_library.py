@@ -214,7 +214,7 @@ def _build_ssr_entry(
         try:
             for fn in os.listdir(manage_path):
                 low = fn.lower()
-                if "_report_v" in low and low.endswith(".pdf"):
+                if "_report_v" in low and low.endswith((".pdf", ".docx")):
                     has_report = True
                 elif low.endswith(".sscore.json"):
                     has_scoring = True
@@ -228,7 +228,7 @@ def _build_ssr_entry(
             try:
                 for fn in os.listdir(parent):
                     low = fn.lower()
-                    if low.startswith(stem + "_report_v") and low.endswith(".pdf"):
+                    if low.startswith(stem + "_report_v") and low.endswith((".pdf", ".docx")):
                         has_report = True
                     elif low == stem + ".sscore.json":
                         has_scoring = True
@@ -297,9 +297,23 @@ def _build_generic_entry(
     has_report = False
     if is_folder and os.path.isdir(manage_path):
         try:
-            has_report = any(fn.lower().endswith(".pdf") and "_report_v" in fn.lower() for fn in os.listdir(manage_path))
+            has_report = any(
+                fn.lower().endswith((".pdf", ".docx")) and "_report_v" in fn.lower()
+                for fn in os.listdir(manage_path)
+            )
         except OSError:
             pass
+    else:
+        parent = os.path.dirname(open_path)
+        stem = os.path.splitext(os.path.basename(open_path))[0].lower()
+        if os.path.isdir(parent):
+            try:
+                has_report = any(
+                    fn.lower().startswith(stem + "_report_v") and fn.lower().endswith((".pdf", ".docx"))
+                    for fn in os.listdir(parent)
+                )
+            except OSError:
+                pass
     if has_report:
         status = "Reported"
     elif ahi is not None:

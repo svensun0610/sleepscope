@@ -692,7 +692,13 @@ def test_report_templates_and_auto_versioning(tmp_path):
     # 偏好记忆
     cfg = str(tmp_path / "settings.json")
     set_report_prefs("Test Clinic", "Dr. Lin", settings_path=cfg)
-    assert get_report_prefs(settings_path=cfg) == {"clinic": "Test Clinic", "doctor": "Dr. Lin"}
+    assert get_report_prefs(settings_path=cfg) == {
+        "clinic": "Test Clinic",
+        "department": "",
+        "doctor": "Dr. Lin",
+        "reviewer": "",
+        "report_format": "pdf",
+    }
 
     # 模板推荐
     rec = Recording(
@@ -805,5 +811,69 @@ def test_start_time_override_parse_and_study_meta_roundtrip(tmp_path):
     assert pat2["start_time_override"] == ""
     assert parse_start_time_override(pat2["start_time_override"]) is None
     assert ssr_path.read_bytes() == raw_before
+
+
+def test_download_dialog_format_helpers():
+    import datetime as dt
+    from sleepscope.gui.dialogs import _format_local_status, _format_recording_time
+    from sleepscope.i18n import set_language
+
+    st_same = int(dt.datetime(2026, 12, 30, 10, 0, 0).timestamp())
+    assert _format_recording_time(st_same, 3600.0, st_same) == "2026-12-30 10:00 – 11:00"
+
+    st_over = int(dt.datetime(2026, 12, 29, 22, 42, 24).timestamp())
+    assert _format_recording_time(st_over, 12 * 3600 + 4 * 60, st_over) == "2026-12-29 22:42 – 12-30 10:46"
+
+    assert _format_recording_time(st_same, 0.5, st_same) == "2026-12-30 10:00:00"
+    assert _format_recording_time(0, 100.0, st_same) == "2026-12-30 10:00:00"
+
+    set_language("zh")
+    try:
+        assert _format_local_status({"exact": []}) == (False, "未下载")
+        assert _format_local_status({"exact": [{"meta": {"patient": {"id": "P101", "name": "Alice"}}}]}) == (
+            True, "已下载（P101 Alice）",
+        )
+        assert _format_local_status({"exact": [{"meta": {"patient": {"id": "P102", "name": ""}}}]}) == (
+            True, "已下载（P102）",
+        )
+        assert _format_local_status({"exact": [{"meta": {}}]}) == (True, "已下载")
+    finally:
+        set_language("en")
+
+
+def test_usb_local_mount_filter_and_non_device_port_cache(tmp_path):
+    from sleepscope.io.sleepscreen_usb import (
+        _NON_SLEEPSCREEN_PORTS,
+        _mark_non_sleepscreen_port,
+        _parse_macos_local_mounts,
+        _should_skip_port,
+    )
+
+    mount_sample = "\n".join([
+        "/dev/disk3s3 on /Volumes/Recovery (apfs, local, journaled, nobrowse)",
+        "//GUEST@host/Nas on /Volumes/Nas (smbfs, nodev, nosuid, noowners)",
+        "/dev/disk4 on /Volumes/STLINKV2-1 (msdos, local, nodev, nosuid, noowners)",
+        "/dev/disk7 on /Volumes/NO NAME (msdos, local, nodev, nosuid, noowners)",
+        "/dev/disk8 on /Volumes/SleepScreen (msdos, local, nodev, nosuid)",
+    ])
+    assert _parse_macos_local_mounts(mount_sample) == ["/Volumes/NO NAME", "/Volumes/SleepScreen"]
+
+    fake_port = tmp_path / "cu.usbmodem_fake"
+    fake_port.write_bytes(b"")
+    fp = str(fake_port)
+    _NON_SLEEPSCREEN_PORTS.pop(fp, None)
+    try:
+        assert _should_skip_port(fp, now=100.0) is False
+        _mark_non_sleepscreen_port(fp, now=100.0)
+        assert _should_skip_port(fp, now=110.0) is True
+        assert _should_skip_port(fp, now=131.0) is False
+        # mtime 改变（设备节点重新枚举）立即失效重探
+        st = os.stat(fp)
+        os.utime(fp, (st.st_atime, st.st_mtime + 10.0))
+        assert _should_skip_port(fp, now=105.0) is False
+    finally:
+        _NON_SLEEPSCREEN_PORTS.pop(fp, None)
+
+
 
 

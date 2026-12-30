@@ -316,7 +316,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dev_btn.hide()
         self.status.addPermanentWidget(self.dev_btn)
         self._dev_timer = QtCore.QTimer(self)
-        self._dev_timer.setInterval(4000)
+        self._dev_timer.setInterval(1200)
         self._dev_timer.timeout.connect(self._poll_sleepscreen_device)
         self._dev_timer.start()
         QtCore.QTimer.singleShot(800, self._poll_sleepscreen_device)
@@ -423,7 +423,7 @@ class MainWindow(QtWidgets.QMainWindow):
         a.addAction(tr("Load Reference Scoring (another scorer)…"), self.load_reference)
         a.addAction(tr("Inter-Scorer Agreement / κ…"), self.show_interscorer)
         a.addSeparator()
-        a.addAction(tr("Generate PDF Report…"), self.make_report, "Ctrl+P")
+        a.addAction(tr("Generate Report…"), self.make_report, "Ctrl+P")
         pmenu = mb.addMenu(tr("Patient"))
         pmenu.addAction(tr("Patient Info / Questionnaires (ESS, STOP-Bang)…"), self.edit_patient)
         pmenu.addAction(tr("Study Database…"), self.show_db)
@@ -475,6 +475,13 @@ class MainWindow(QtWidgets.QMainWindow):
         s.addSeparator()
         s.addAction(tr("Download Folder…"), self._on_set_download_dir)
         s.addAction(tr("Reset Download Folder"), self._on_reset_download_dir)
+        s.addSeparator()
+        s.addAction(tr("Report Templates…"), self.edit_report_templates)
+
+    def edit_report_templates(self):
+        from .report_template_dialog import ReportTemplateDialog
+        dlg = ReportTemplateDialog(self)
+        dlg.exec()
 
     def _on_set_download_dir(self):
         from ..io.sleepscreen_usb import get_download_dir, set_download_dir
@@ -617,7 +624,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dev_snapshot = snap
         if snap is None:
             self.dev_btn.hide()
+            self._dev_timer.setInterval(1200)
             return
+        self._dev_timer.setInterval(4000 if snap.mount_dir else 1200)
         rtc_tag = "RTC OK" if snap.rtc_valid else "RTC!"
         n_ssr = len(snap.ssr_files)
         self.dev_btn.setText(f"● SleepScreen | {snap.bat_pct}% ({snap.bat_mv / 1000.0:.2f}V) | {rtc_tag} | {n_ssr} .ssr")
@@ -1291,47 +1300,139 @@ class MainWindow(QtWidgets.QMainWindow):
 
         from ..io.sleepscreen_usb import get_download_dir
         from ..report import (
+            build_docx_report,
             build_report,
             get_report_prefs,
-            next_report_path,
+            get_template,
+            list_templates,
+            load_report_draft,
+            resolve_report_paths,
+            save_report_draft,
             set_report_prefs,
             suggest_report_template,
         )
 
-        default_tpl = suggest_report_template(self.rec, self.result, self.mapping, self.study)
+        tpl_list = list_templates()
+        tpl_ids = {t["id"] for t in tpl_list}
+        draft = load_report_draft(self.rec.path)
         prefs = get_report_prefs()
-        preview_path = next_report_path(self.rec.path, fallback_dir=get_download_dir())
+
+        draft_tpl = str(draft.get("template_id") or "")
+        default_tpl = draft_tpl if draft_tpl in tpl_ids else suggest_report_template(
+            self.rec, self.result, self.mapping, self.study,
+        )
+        default_cfg = get_template(default_tpl)
+        clinic_init = str(draft.get("clinic") or prefs["clinic"] or default_cfg.get("clinic") or "")
+        dept_init = str(draft.get("department") or prefs["department"] or default_cfg.get("department") or "")
+        doctor_init = str(draft.get("doctor") or prefs["doctor"] or "")
+        reviewer_init = str(draft.get("reviewer") or prefs["reviewer"] or default_cfg.get("default_reviewer") or "")
+        comments_init = str(draft.get("comments") if "comments" in draft else self._report_comments)
+        fmt_init = str(draft.get("output_format") or prefs["report_format"] or "pdf")
+        last_pdf = str(draft.get("last_pdf_path") or "")
+        last_docx = str(draft.get("last_docx_path") or "")
+        report_date_init = str(draft.get("report_date") or "")
+
+        dl_dir = get_download_dir()
+        existing_probe = resolve_report_paths(
+            self.rec.path, "pdf", mode="overwrite", last_pdf=last_pdf, last_docx=last_docx, fallback_dir=dl_dir,
+        )
+        has_existing = bool(
+            (last_pdf and os.path.isfile(last_pdf))
+            or (last_docx and os.path.isfile(last_docx))
+            or os.path.isfile(existing_probe["pdf"])
+        )
+
         dlg = ReportDialog(
             self,
             default_template=default_tpl,
-            clinic=prefs["clinic"],
-            doctor=prefs["doctor"],
-            comments=self._report_comments,
-            save_preview=preview_path,
+            clinic=clinic_init,
+            department=dept_init,
+            doctor=doctor_init,
+            reviewer=reviewer_init,
+            report_date=report_date_init,
+            comments=comments_init,
+            output_format=fmt_init,
+            templates=tpl_list,
+            has_existing_report=has_existing,
+            rec_path=self.rec.path,
+            fallback_dir=dl_dir,
+            last_pdf=last_pdf,
+            last_docx=last_docx,
         )
         if not dlg.exec():
             return
-        clinic = dlg.clinic.text().strip() or tr("Sleep Center")
-        doctor = dlg.doctor.text().strip()
-        comments = dlg.comments.toPlainText()
-        tpl = dlg.selected_template()
+        vals = dlg.values()
+        clinic = vals["clinic"] or tr("Sleep Center")
+        dept = vals["department"]
+        doctor = vals["doctor"]
+        reviewer = vals["reviewer"]
+        report_date = vals["report_date"]
+        comments = vals["comments"]
+        tpl_id = vals["template_id"]
+        out_fmt = vals["output_format"]
+        save_mode = vals["save_mode"]
         self._report_comments = comments
         try:
-            set_report_prefs(clinic, doctor)
+            set_report_prefs(clinic, doctor, department=dept, reviewer=reviewer, report_format=out_fmt)
         except OSError:
             pass
 
-        out_path = next_report_path(self.rec.path, fallback_dir=get_download_dir())
+        tpl_cfg = get_template(tpl_id)
+        paths = resolve_report_paths(
+            self.rec.path,
+            out_fmt,
+            mode=save_mode,
+            last_pdf=last_pdf,
+            last_docx=last_docx,
+            fallback_dir=dl_dir,
+        )
         try:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-            build_report(out_path, self.rec, self.result, clinic, doctor, comments, template=tpl)
+            if "pdf" in paths:
+                build_report(
+                    paths["pdf"], self.rec, self.result, clinic, doctor, comments,
+                    template=tpl_id, reviewer=reviewer, department=dept,
+                    report_date=report_date, template_cfg=tpl_cfg,
+                )
+            if "docx" in paths:
+                build_docx_report(
+                    paths["docx"], self.rec, self.result, clinic, doctor, comments,
+                    template=tpl_id, reviewer=reviewer, department=dept,
+                    report_date=report_date, template_cfg=tpl_cfg,
+                )
         except Exception as ex:
             QtWidgets.QMessageBox.critical(self, tr("Report Failed"), str(ex))
             return
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        self.status.showMessage(tr("Report saved: {path}", path=out_path), 10000)
-        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(out_path))
+
+        new_draft = {
+            "template_id": tpl_id,
+            "clinic": clinic,
+            "department": dept,
+            "doctor": doctor,
+            "reviewer": reviewer,
+            "report_date": report_date,
+            "comments": comments,
+            "output_format": out_fmt,
+            "last_pdf_path": paths.get("pdf", last_pdf),
+            "last_docx_path": paths.get("docx", last_docx),
+        }
+        try:
+            save_report_draft(self.rec.path, new_draft)
+        except OSError:
+            pass
+        self._record_current_in_history(self.result.metrics if self.result else None)
+
+        if "pdf" in paths and "docx" in paths:
+            self.status.showMessage(tr("Reports saved: {pdf} and {docx}", pdf=paths["pdf"], docx=paths["docx"]), 12000)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(paths["pdf"]))
+        elif "docx" in paths:
+            self.status.showMessage(tr("Report saved: {path}", path=paths["docx"]), 10000)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(paths["docx"]))
+        else:
+            self.status.showMessage(tr("Report saved: {path}", path=paths["pdf"]), 10000)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(paths["pdf"]))
 
     # ------------------------------------------------------------ 刷新
     def _sync_scale(self, s):

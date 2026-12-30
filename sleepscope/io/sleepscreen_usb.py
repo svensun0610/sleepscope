@@ -13,6 +13,7 @@ import re
 import select
 import shutil
 import struct
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -34,6 +35,8 @@ CMD_GET_FAULT = 0x50
 STATE_NAMES = {0: "BOOT", 1: "IDLE", 2: "RECORD", 3: "USB", 4: "SHUTDOWN"}
 SENSOR_NAMES = ("RIP", "FLOW", "IMU", "SPO2", "MIC", "BATT")
 _SKIP_VOLUMES = {"Macintosh HD", "Recovery", "STLINKV2-1"}
+_NON_DEVICE_TTL_S = 30.0
+_NON_SLEEPSCREEN_PORTS: dict[str, tuple[float, float]] = {}
 
 
 def crc16_ccitt(data: bytes, init: int = 0xFFFF) -> int:
@@ -204,20 +207,83 @@ def _list_ssr_in_rec(rec_dir: str) -> list[tuple[str, str, int, float]]:
     return entries
 
 
+def _should_skip_port(port: str, now: Optional[float] = None) -> bool:
+    """缓存已知非 SleepScreen 串口（如 ST-Link VCP），设备节点未重建且未过期时跳过探测。"""
+    entry = _NON_SLEEPSCREEN_PORTS.get(port)
+    if entry is None:
+        return False
+    prev_mtime, checked_at = entry
+    cur_t = time.monotonic() if now is None else now
+    if cur_t - checked_at >= _NON_DEVICE_TTL_S:
+        return False
+    try:
+        cur_mtime = os.stat(port).st_mtime
+    except OSError:
+        _NON_SLEEPSCREEN_PORTS.pop(port, None)
+        return False
+    return cur_mtime == prev_mtime
+
+
+def _mark_non_sleepscreen_port(port: str, now: Optional[float] = None) -> None:
+    try:
+        cur_mtime = os.stat(port).st_mtime
+    except OSError:
+        _NON_SLEEPSCREEN_PORTS.pop(port, None)
+        return
+    _NON_SLEEPSCREEN_PORTS[port] = (cur_mtime, time.monotonic() if now is None else now)
+
+
+def _parse_macos_local_mounts(mount_output: str) -> list[str]:
+    """从 `/sbin/mount` 输出中仅提取 /Volumes 下的本地可见卷，跳过 SMB/NFS 等网络盘。"""
+    mounts: list[str] = []
+    for line in mount_output.splitlines():
+        if " on /Volumes/" not in line or " (" not in line or not line.endswith(")"):
+            continue
+        _, rest = line.split(" on ", 1)
+        mp, opts_part = rest.rsplit(" (", 1)
+        opts = {o.strip() for o in opts_part[:-1].split(",")}
+        if "local" not in opts or "nobrowse" in opts:
+            continue
+        name = os.path.basename(mp.rstrip("/"))
+        if not name or name.startswith(".") or name in _SKIP_VOLUMES or name.upper().startswith("STLINK"):
+            continue
+        if mp not in mounts:
+            mounts.append(mp)
+    return sorted(mounts)
+
+
+def _local_volume_mounts() -> Optional[list[str]]:
+    """读取 macOS 本地挂载卷列表（不触发网络盘 I/O）；异常时返回 None 以回退。"""
+    try:
+        res = subprocess.run(
+            ["/sbin/mount"], capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return _parse_macos_local_mounts(res.stdout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def find_sleepscreen_mount() -> tuple[Optional[str], list[tuple[str, str, int, float]]]:
     """查找挂载的 SleepScreen V1 U 盘及 `REC/` 下的 `.ssr` 文件列表。"""
     if sys.platform != "darwin":
         return None, []
-    try:
-        vols = sorted(os.listdir("/Volumes"))
-    except OSError:
-        return None, []
+    mounts = _local_volume_mounts()
+    if mounts is None:
+        try:
+            vols = sorted(os.listdir("/Volumes"))
+        except OSError:
+            return None, []
+        mounts = [
+            os.path.join("/Volumes", vol)
+            for vol in vols
+            if vol not in _SKIP_VOLUMES and not vol.startswith(".") and not vol.upper().startswith("STLINK")
+        ]
 
     fallback: tuple[Optional[str], list[tuple[str, str, int, float]]] = (None, [])
-    for vol in vols:
-        if vol in _SKIP_VOLUMES or vol.startswith("."):
-            continue
-        mount = os.path.join("/Volumes", vol)
+    for mount in mounts:
+        vol = os.path.basename(mount.rstrip("/"))
         rec_dir = os.path.join(mount, "REC")
         try:
             if not os.path.isdir(rec_dir):
@@ -245,10 +311,14 @@ def probe_and_sync_device(auto_sync: bool = True, max_drift_s: int = 5,
     matched_port = None
     info = None
     for port in candidates:
+        if port != port_hint and _should_skip_port(port):
+            continue
         info = probe_port(port, timeout=0.25)
         if info is not None:
+            _NON_SLEEPSCREEN_PORTS.pop(port, None)
             matched_port = port
             break
+        _mark_non_sleepscreen_port(port)
     if matched_port is None or info is None:
         return None
 
